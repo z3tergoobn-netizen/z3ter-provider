@@ -7,7 +7,7 @@
 
 const PROVIDER_NAME = "Z3ter Provider";
 const ALOOY_HOME = "https://fitnur.com/alooytv";
-const ALOOY_FALLBACK = "https://alooytv.com";
+const ALOOY_FALLBACK = "https://aloooytv.com";
 const ELCINEMA_SEARCH = "https://elcinema.com/search/work/";
 
 const TMDB_API_KEY = "09c002491851747716f94bd211a6681b";
