@@ -1,13 +1,12 @@
-
 "use strict";
 
 /**
- *  ©© This project is just a test made by AI
+ * ©© This project is just a test made by AI
  */
 
 const PROVIDER_NAME = "Z3ter Provider";
-const ALOOY_HOME = "https://fitnur.com/alooytv";
-const ALOOY_FALLBACK = "https://aloooytv.com";
+const ALOOY_OFFICIAL = "https://aloooytv.com";
+const ALOOY_LINKS = "https://fitnur.com/alooytv";
 const ELCINEMA_SEARCH = "https://elcinema.com/search/work/";
 
 const TMDB_API_KEY = "09c002491851747716f94bd211a6681b";
@@ -18,8 +17,9 @@ const USER_AGENT =
   "Chrome/131.0.0.0 Safari/537.36";
 
 let cachedDomain = null;
+let cachedDomainAt = 0;
+const DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
 
-// Cache مؤقت داخل ذاكرة المزود.
 const requestCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -27,27 +27,19 @@ async function withCache(key, ttlMs, loader) {
   const now = Date.now();
   const cached = requestCache.get(key);
 
-  if (cached && cached.expiresAt > now) {
-    return cached.promise;
-  }
+  if (cached && cached.expiresAt > now) return cached.promise;
 
   const promise = Promise.resolve().then(loader);
-  requestCache.set(key, {
-    expiresAt: now + ttlMs,
-    promise
-  });
+  requestCache.set(key, { expiresAt: now + ttlMs, promise });
 
   try {
     return await promise;
   } catch (error) {
-    if (requestCache.get(key)?.promise === promise) {
-      requestCache.delete(key);
-    }
+    if (requestCache.get(key)?.promise === promise) requestCache.delete(key);
     throw error;
   }
 }
 
-// تشغيل عدد محدود من المهام بالتوازي.
 async function mapLimit(items, limit, mapper) {
   const results = new Array(items.length);
   let nextIndex = 0;
@@ -57,9 +49,7 @@ async function mapLimit(items, limit, mapper) {
     async () => {
       while (true) {
         const index = nextIndex++;
-
         if (index >= items.length) return;
-
         results[index] = await mapper(items[index], index);
       }
     }
@@ -79,12 +69,8 @@ function decodeHtml(value) {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&#(\d+);/g, (_, n) =>
-      String.fromCharCode(Number(n))
-    )
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
-      String.fromCharCode(parseInt(n, 16))
-    );
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
 }
 
 function stripTags(value) {
@@ -116,10 +102,7 @@ function getAttribute(tag, name) {
 
 function absoluteUrl(url, base) {
   const value = decodeHtml(String(url || "").trim());
-
-  if (!value || /^(data:|blob:|javascript:)/i.test(value)) {
-    return "";
-  }
+  if (!value || /^(data:|blob:|javascript:)/i.test(value)) return "";
 
   try {
     return new URL(value, base).href;
@@ -152,9 +135,7 @@ async function fetchText(url) {
     redirect: "follow"
   });
 
-  if (!response.ok) {
-    throw new Error("HTTP " + response.status + " for " + url);
-  }
+  if (!response.ok) throw new Error("HTTP " + response.status + " for " + url);
 
   return {
     text: await response.text(),
@@ -169,9 +150,7 @@ function parseHtml(html) {
   const source = String(html || "");
   const nodes = [];
   const stack = [];
-
-  const tokenPattern =
-    /<!--[\s\S]*?-->|<![^>]*>|<\/?[a-zA-Z][^>]*>/g;
+  const tokenPattern = /<!--[\s\S]*?-->|<![^>]*>|<\/?[a-zA-Z][^>]*>/g;
 
   const voidTags = new Set([
     "area", "base", "br", "col", "embed", "hr",
@@ -183,14 +162,10 @@ function parseHtml(html) {
 
   while ((match = tokenPattern.exec(source)) !== null) {
     const token = match[0];
-
-    if (token.startsWith("<!--") || token.startsWith("<!")) {
-      continue;
-    }
+    if (token.startsWith("<!--") || token.startsWith("<!")) continue;
 
     const closing = /^<\//.test(token);
     const tagMatch = token.match(/^<\/?([a-zA-Z][\w:-]*)/);
-
     if (!tagMatch) continue;
 
     const tag = tagMatch[1].toLowerCase();
@@ -237,9 +212,7 @@ function parseHtml(html) {
 }
 
 function hasClass(node, className) {
-  return getAttribute(node.attrs, "class")
-    .split(/\s+/)
-    .includes(className);
+  return getAttribute(node.attrs, "class").split(/\s+/).includes(className);
 }
 
 function descendants(node, predicate) {
@@ -264,42 +237,133 @@ function getNodeUrl(node, attribute, base) {
   return absoluteUrl(getAttribute(node.attrs, attribute), base);
 }
 
-/* -------------------- AlooyTV domain -------------------- */
+/* -------------------- AlooyTV domain discovery -------------------- */
 
-async function getAlooyDomain() {
-  if (cachedDomain) return cachedDomain;
-
+function getUrlOrigin(value, base) {
   try {
-    const page = await fetchText(ALOOY_HOME);
-    const anchors = page.text.match(/<a\b[^>]*>/gi) || [];
+    const parsed = new URL(value, base);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch (_) {
+    return "";
+  }
+}
 
-    for (const anchor of anchors) {
-      const href = getAttribute(anchor, "href");
+function isOfficialAlooyHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return host === "aloooytv.com" ||
+    host.endsWith(".aloooytv.com") ||
+    host === "fitnur.com" ||
+    host.endsWith(".fitnur.com");
+}
 
-      if (
-        /alooytv/i.test(href) &&
-        /\.com(?:[/:?#]|$)/i.test(href)
-      ) {
-        const url = absoluteUrl(href, page.url);
-        const match = url.match(/^(https?:\/\/[^/]+)/i);
+function extractExternalRedirect(html, baseUrl) {
+  const source = String(html || "");
+  const candidates = [];
 
-        if (match) {
-          cachedDomain = match[1];
-          console.log("[Z3ter] AlooyTV domain:", cachedDomain);
-          return cachedDomain;
-        }
-      }
+  const patterns = [
+    /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"';]+)[^"']*["']/ig,
+    /(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*["']([^"']+)["']/ig,
+    /location\s*\.\s*replace\s*\(\s*["']([^"']+)["']\s*\)/ig,
+    /(?:window\s*\.\s*)?location\s*\.\s*assign\s*\(\s*["']([^"']+)["']\s*\)/ig
+  ];
+
+  for (const pattern of patterns) {
+    let match;
+    while ((match = pattern.exec(source)) !== null) {
+      candidates.push(decodeHtml(match[1].trim()));
     }
-  } catch (error) {
-    console.error(
-      "[Z3ter] Domain discovery failed:",
-      error.message || String(error)
-    );
   }
 
-  cachedDomain = ALOOY_FALLBACK;
-  console.log("[Z3ter] Using fallback domain:", cachedDomain);
-  return cachedDomain;
+  const anchors = source.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
+  for (const anchor of anchors) {
+    const href = getAttribute(anchor, "href");
+    const label = stripTags(anchor);
+    if (href && /(شاهد|مشاهدة|ابدأ|watch|stream|enter)/i.test(label)) candidates.push(href);
+  }
+
+  const frames = source.match(/<iframe\b[^>]*>/gi) || [];
+  for (const frame of frames) {
+    const src = getAttribute(frame, "src");
+    if (src) candidates.push(src);
+  }
+
+  for (const candidate of candidates) {
+    const origin = getUrlOrigin(candidate, baseUrl);
+    if (!origin) continue;
+
+    try {
+      const host = new URL(origin).hostname;
+      if (!isOfficialAlooyHost(host)) return origin;
+    } catch (_) {}
+  }
+
+  return "";
+}
+
+async function getAlooyDomain(mediaType, forceRefresh) {
+  const now = Date.now();
+
+  if (!forceRefresh && cachedDomain && now - cachedDomainAt < DOMAIN_CACHE_TTL_MS) {
+    return cachedDomain;
+  }
+
+  const routes = mediaType === "movie"
+    ? ["/go/movies", "/go/watch", "/go/series"]
+    : ["/go/series", "/go/watch", "/go/movies"];
+
+  const tried = [];
+
+  for (const route of routes) {
+    const url = ALOOY_OFFICIAL + route;
+
+    try {
+      const page = await fetchText(url);
+      const finalOrigin = getUrlOrigin(page.url || url, ALOOY_OFFICIAL);
+
+      if (finalOrigin && !isOfficialAlooyHost(new URL(finalOrigin).hostname)) {
+        cachedDomain = finalOrigin;
+        cachedDomainAt = Date.now();
+        console.log("[Z3ter] AlooyTV viewing domain discovered:", cachedDomain, "via", route);
+        return cachedDomain;
+      }
+
+      const external = extractExternalRedirect(page.text, page.url || url);
+      if (external) {
+        cachedDomain = external;
+        cachedDomainAt = Date.now();
+        console.log("[Z3ter] AlooyTV viewing domain found in redirect page:", cachedDomain);
+        return cachedDomain;
+      }
+
+      tried.push(route + " remained on official host");
+    } catch (error) {
+      tried.push(route + ": " + (error.message || String(error)));
+      console.log("[Z3ter] Route probe failed:", route, error.message || String(error));
+    }
+  }
+
+  try {
+    const page = await fetchText(ALOOY_LINKS);
+    const external = extractExternalRedirect(page.text, page.url || ALOOY_LINKS);
+
+    if (external) {
+      cachedDomain = external;
+      cachedDomainAt = Date.now();
+      console.log("[Z3ter] Viewing domain discovered from official links page:", cachedDomain);
+      return cachedDomain;
+    }
+  } catch (error) {
+    console.log("[Z3ter] Official links page unavailable:", error.message || String(error));
+  }
+
+  cachedDomain = null;
+  cachedDomainAt = 0;
+
+  throw new Error(
+    "Could not resolve the current AlooyTV viewing host from its official redirect routes. " +
+    tried.join(" | ")
+  );
 }
 
 /* -------------------- TMDB official API -------------------- */
@@ -319,12 +383,7 @@ async function tmdbJson(path, language) {
       redirect: "follow"
     });
 
-    if (!response.ok) {
-      throw new Error(
-        "TMDB API HTTP " + response.status + " for " + path
-      );
-    }
-
+    if (!response.ok) throw new Error("TMDB API HTTP " + response.status + " for " + path);
     return response.json();
   });
 }
@@ -336,62 +395,33 @@ async function getTmdbTitles(tmdbId, mediaType) {
 
   function addTitle(value) {
     const title = stripTags(value || "").trim();
-
     if (
       title &&
-      !titles.some(
-        existing =>
-          normalizeTitle(existing) === normalizeTitle(title)
-      )
-    ) {
-      titles.push(title);
-    }
+      !titles.some(existing => normalizeTitle(existing) === normalizeTitle(title))
+    ) titles.push(title);
   }
 
-  // العناوين العربية والإنجليزية والاسم الأصلي.
   for (const language of ["ar-SA", "en-US"]) {
     try {
       const data = await tmdbJson(type + "/" + id, language);
-
       addTitle(type === "tv" ? data.name : data.title);
       addTitle(type === "tv" ? data.original_name : data.original_title);
-
-      console.log(
-        "[Z3ter] TMDB " + language + ":",
-        type === "tv" ? data.name : data.title
-      );
+      console.log("[Z3ter] TMDB " + language + ":", type === "tv" ? data.name : data.title);
     } catch (error) {
-      console.error(
-        "[Z3ter] TMDB lookup " + language + ":",
-        error.message || String(error)
-      );
+      console.error("[Z3ter] TMDB lookup " + language + ":", error.message || String(error));
     }
   }
 
-  // أسماء بديلة من TMDB، إن توفرت.
   try {
-    const data = await tmdbJson(
-      type + "/" + id + "/alternative_titles",
-      "en-US"
-    );
-
-    const alternatives =
-      type === "tv" ? (data.results || []) : (data.titles || []);
-
-    for (const item of alternatives) {
-      addTitle(item.title || item.name);
-    }
+    const data = await tmdbJson(type + "/" + id + "/alternative_titles", "en-US");
+    const alternatives = type === "tv" ? (data.results || []) : (data.titles || []);
+    for (const item of alternatives) addTitle(item.title || item.name);
   } catch (error) {
-    console.log(
-      "[Z3ter] TMDB alternative titles unavailable:",
-      error.message || String(error)
-    );
+    console.log("[Z3ter] TMDB alternative titles unavailable:", error.message || String(error));
   }
 
   if (!titles.length) {
-    throw new Error(
-      "TMDB returned no titles. Check the API key and TMDB ID."
-    );
+    throw new Error("TMDB returned no titles. Check the API key and TMDB ID.");
   }
 
   return titles;
@@ -401,95 +431,106 @@ async function getTmdbTitles(tmdbId, mediaType) {
 
 function isLikelyAlooyWorkUrl(url, baseUrl) {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url, baseUrl);
     const base = new URL(baseUrl);
-
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     if (parsed.hostname !== base.hostname) return false;
 
-    if (
-      /\/search|\/category|\/genre|\/page\/|\/login|\/register|\/contact/i
-        .test(parsed.pathname)
-    ) {
-      return false;
-    }
+    const path = parsed.pathname.toLowerCase();
 
-    return /\/watch\//i.test(parsed.pathname) ||
-      /\.html?$/i.test(parsed.pathname);
+    if (
+      path === "/" ||
+      /\.(?:css|js|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|xml|json)$/i.test(path) ||
+      /\/(?:search|category|categories|genre|genres|tag|page|login|register|contact|about|privacy|go|assets|static|wp-content|wp-admin)(?:\/|$)/i.test(path) ||
+      /\/page\/\d+\/?$/i.test(path)
+    ) return false;
+
+    return true;
   } catch (_) {
     return false;
   }
 }
 
 function parseAlooyResults(html, baseUrl) {
-  const nodes = parseHtml(html);
+  const source = String(html || "");
+  const nodes = parseHtml(source);
   const results = [];
   const seen = new Set();
 
   function add(anchor, titleOverride, urlOverride) {
     const title = stripTags(
-      titleOverride || nodeText(anchor) ||
-      getAttribute(anchor.attrs, "title")
+      titleOverride ||
+      nodeText(anchor) ||
+      getAttribute(anchor.attrs, "title") ||
+      getAttribute(anchor.attrs, "aria-label") ||
+      getAttribute(anchor.attrs, "data-title")
     );
 
-    const url = urlOverride ||
-      getNodeUrl(anchor, "href", baseUrl);
+    const rawUrl = urlOverride ||
+      getAttribute(anchor.attrs, "href") ||
+      getAttribute(anchor.attrs, "data-href") ||
+      getAttribute(anchor.attrs, "data-url");
 
-    if (
-      !title ||
-      !url ||
-      !isLikelyAlooyWorkUrl(url, baseUrl)
-    ) {
-      return;
-    }
+    const url = absoluteUrl(rawUrl, baseUrl);
+    if (!title || !url || !isLikelyAlooyWorkUrl(url, baseUrl)) return;
 
     const key = url.split("#")[0];
-
     if (seen.has(key)) return;
     seen.add(key);
 
     results.push({ title, url, poster: "" });
   }
 
-  // أولًا: بنية بطاقات الموقع المعروفة.
   const containers = nodes.filter(
     node =>
       node.tag === "div" &&
-      hasClass(node, "movie-container")
+      (hasClass(node, "movie-container") ||
+       hasClass(node, "movie-card") ||
+       hasClass(node, "item") ||
+       hasClass(node, "film-card"))
   );
 
   for (const container of containers) {
-    for (const card of container.children || []) {
-      if (card.tag !== "div") continue;
+    const anchors = [
+      ...(container.tag === "a" ? [container] : []),
+      ...descendants(container, node => node.tag === "a")
+    ];
 
-      const all = [card, ...descendants(card, () => true)];
-      const titleBox = all.find(
-        node =>
-          node.tag === "div" &&
-          hasClass(node, "movie-title")
+    for (const anchor of anchors) {
+      add(
+        anchor,
+        getAttribute(anchor.attrs, "title") ||
+        getAttribute(anchor.attrs, "aria-label") ||
+        nodeText(anchor)
       );
-
-      const anchor = titleBox &&
-        descendants(titleBox, node => node.tag === "a")[0];
-
-      if (anchor) add(anchor);
     }
   }
 
-  // احتياط: قوالب HTML مختلفة للنتائج العربية.
-  if (!results.length) {
-    for (const anchor of nodes.filter(node => node.tag === "a")) {
-      const url = getNodeUrl(anchor, "href", baseUrl);
-      const title = nodeText(anchor) ||
-        getAttribute(anchor.attrs, "title");
+  for (const anchor of nodes.filter(node => node.tag === "a")) add(anchor);
 
-      if (
-        url &&
-        title &&
-        isLikelyAlooyWorkUrl(url, baseUrl)
-      ) {
-        add(anchor, title, url);
+  if (!results.length) {
+    try {
+      const data = JSON.parse(source);
+      const visited = new Set();
+
+      function walk(value, depth) {
+        if (!value || typeof value !== "object" || depth > 8 || visited.has(value)) return;
+        visited.add(value);
+
+        if (!Array.isArray(value)) {
+          const title = value.title || value.name || value.label;
+          const rawUrl = value.url || value.link || value.href || value.permalink || value.watch_url;
+          if (title && rawUrl) {
+            add({ attrs: "", inner: "" }, title, absoluteUrl(rawUrl, baseUrl));
+          }
+        }
+
+        const children = Array.isArray(value) ? value : Object.values(value);
+        for (const child of children) walk(child, depth + 1);
       }
-    }
+
+      walk(data, 0);
+    } catch (_) {}
   }
 
   return results;
@@ -502,25 +543,13 @@ function scoreTitle(candidateTitle, targetTitle) {
   if (!candidate || !target) return 0;
   if (candidate === target) return 100;
 
-  if (
-    candidate.startsWith(target) ||
-    target.startsWith(candidate)
-  ) {
-    return 82;
-  }
+  if (candidate.startsWith(target) || target.startsWith(candidate)) return 82;
 
   const targetWords = target.split(" ").filter(Boolean);
-  const candidateWords = new Set(
-    candidate.split(" ").filter(Boolean)
-  );
+  const candidateWords = new Set(candidate.split(" ").filter(Boolean));
+  const common = targetWords.filter(word => candidateWords.has(word));
 
-  const common = targetWords.filter(
-    word => candidateWords.has(word)
-  );
-
-  return targetWords.length
-    ? (common.length / targetWords.length) * 70
-    : 0;
+  return targetWords.length ? (common.length / targetWords.length) * 70 : 0;
 }
 
 function chooseBestResult(results, targetTitles) {
@@ -530,7 +559,6 @@ function chooseBestResult(results, targetTitles) {
   for (const result of results) {
     for (const target of targetTitles) {
       const score = scoreTitle(result.title, target);
-
       if (score > bestScore) {
         best = result;
         bestScore = score;
@@ -538,38 +566,76 @@ function chooseBestResult(results, targetTitles) {
     }
   }
 
-  return bestScore >= 45
-    ? { ...best, score: bestScore }
-    : null;
+  return bestScore >= 45 ? { ...best, score: bestScore } : null;
+}
+
+function buildAlooySearchUrls(domain, title) {
+  const encoded = encodeURIComponent(title);
+  const slug = normalizeTitle(title).replace(/\s+/g, "-");
+
+  return [
+    domain + "/search?q=" + encoded,
+    domain + "/search?query=" + encoded,
+    domain + "/search?keyword=" + encoded,
+    domain + "/?s=" + encoded,
+    domain + "/search/" + encodeURIComponent(slug)
+  ];
 }
 
 async function searchAlooy(title, domain) {
-  const key =
-    "alooy-search:" + domain + ":" + normalizeTitle(title);
+  const key = "alooy-search:" + domain + ":" + normalizeTitle(title);
 
-  return withCache(key, 5 * 60 * 1000, async () => {
-    const page = await fetchText(
-      domain + "/search?q=" + encodeURIComponent(title)
-    );
+  return withCache(key, 3 * 60 * 1000, async () => {
+    let lastError = null;
 
-    const results = parseAlooyResults(
-      page.text,
-      page.url || domain
-    );
+    for (const url of buildAlooySearchUrls(domain, title)) {
+      try {
+        const page = await fetchText(url);
+        const results = parseAlooyResults(page.text, page.url || domain);
 
-    console.log(
-      "[Z3ter] Alooy results for",
-      title + ":",
-      results.length
-    );
+        console.log("[Z3ter] Alooy search", url, "=>", results.length, "results");
+        if (results.length) return results;
+      } catch (error) {
+        lastError = error;
+        console.log("[Z3ter] Search endpoint failed:", url, error.message || String(error));
+      }
+    }
 
-    return results;
+    if (lastError) {
+      console.log("[Z3ter] No usable search response for", title, "| last error:", lastError.message || String(lastError));
+    }
+
+    return [];
   });
+}
+
+async function searchAlooyTitles(titles, domain) {
+  const groups = await mapLimit(titles, 3, async title => {
+    try {
+      return await searchAlooy(title, domain);
+    } catch (error) {
+      console.log("[Z3ter] Search failed for", title + ":", error.message || String(error));
+      return [];
+    }
+  });
+
+  const results = [];
+  const seen = new Set();
+
+  for (const group of groups) {
+    for (const item of group || []) {
+      if (!seen.has(item.url)) {
+        seen.add(item.url);
+        results.push(item);
+      }
+    }
+  }
+
+  return results;
 }
 
 /* -------------------- elCinema optional aliases -------------------- */
 
-// مصدر مساعد فقط. فشل البحث هنا لا يوقف المزود.
 async function fetchElcinemaAliases(query) {
   try {
     const page = await fetchText(
@@ -581,55 +647,30 @@ async function fetchElcinemaAliases(query) {
     const seen = new Set();
 
     for (const anchor of nodes.filter(node => node.tag === "a")) {
-      const url = getNodeUrl(
-        anchor,
-        "href",
-        page.url || ELCINEMA_SEARCH
-      );
-
-      const title = nodeText(anchor) ||
-        getAttribute(anchor.attrs, "title");
-
+      const url = getNodeUrl(anchor, "href", page.url || ELCINEMA_SEARCH);
+      const title = nodeText(anchor) || getAttribute(anchor.attrs, "title");
       if (!url || !title) continue;
 
       let parsed;
-
-      try {
-        parsed = new URL(url);
-      } catch (_) {
-        continue;
-      }
+      try { parsed = new URL(url); } catch (_) { continue; }
 
       if (
         !/(^|\.)elcinema\.com$/i.test(parsed.hostname) ||
         !/\/work\/\d+\/?/i.test(parsed.pathname)
-      ) {
-        continue;
-      }
+      ) continue;
 
       const normalized = normalizeTitle(title);
-
       if (!normalized || seen.has(normalized)) continue;
 
       seen.add(normalized);
       aliases.push(title);
-
       if (aliases.length >= 8) break;
     }
 
-    console.log(
-      "[Z3ter] elCinema aliases for",
-      query + ":",
-      aliases.length
-    );
-
+    console.log("[Z3ter] elCinema aliases for", query + ":", aliases.length);
     return aliases;
   } catch (error) {
-    console.log(
-      "[Z3ter] elCinema unavailable:",
-      error.message || String(error)
-    );
-
+    console.log("[Z3ter] elCinema unavailable:", error.message || String(error));
     return [];
   }
 }
@@ -646,7 +687,6 @@ async function getElcinemaAliases(query) {
 
 function getEpisodeNumber(label) {
   const text = stripTags(label);
-
   const patterns = [
     /(?:episode|ep|الحلقة|حلقة|الحلقه)\s*[-:#]?\s*(\d+)/i,
     /^\s*(\d+)\s*$/
@@ -668,14 +708,11 @@ async function getEpisodeUrl(seriesUrl, season, episode) {
   );
 
   const nodes = parseHtml(page.text);
-
   const episodeLinks = nodes.filter(
     node =>
       node.tag === "a" &&
-      (
-        hasClass(node, "btn-ep") ||
-        /episode|الحلقة|حلقة|الحلقه/i.test(nodeText(node))
-      )
+      (hasClass(node, "btn-ep") ||
+       /episode|الحلقة|حلقة|الحلقه/i.test(nodeText(node)))
   );
 
   const candidates = episodeLinks
@@ -683,39 +720,23 @@ async function getEpisodeUrl(seriesUrl, season, episode) {
       label: nodeText(node),
       url: getNodeUrl(node, "href", page.url || seriesUrl)
     }))
-    .filter(
-      item =>
-        item.url &&
-        getEpisodeNumber(item.label) !== null
-    );
+    .filter(item => item.url && getEpisodeNumber(item.label) !== null);
 
-  console.log(
-    "[Z3ter] Episode links found:",
-    candidates.length
-  );
+  console.log("[Z3ter] Episode links found:", candidates.length);
 
   const wanted = Number(episode);
-
-  const matches = candidates.filter(
-    item => getEpisodeNumber(item.label) === wanted
-  );
+  const matches = candidates.filter(item => getEpisodeNumber(item.label) === wanted);
 
   if (matches.length === 1) return matches[0].url;
 
   if (matches.length > 1) {
     const wantedSeason = Number(season);
-
     const seasonMatches = matches.filter(item =>
-      new RegExp(
-        "(?:season|الموسم|موسم)\\s*" + wantedSeason,
-        "i"
-      ).test(normalizeTitle(item.label))
+      new RegExp("(?:season|الموسم|موسم)\\s*" + wantedSeason, "i")
+        .test(normalizeTitle(item.label))
     );
 
-    if (seasonMatches.length === 1) {
-      return seasonMatches[0].url;
-    }
-
+    if (seasonMatches.length === 1) return seasonMatches[0].url;
     throw new Error("Multiple links match episode " + wanted);
   }
 
@@ -731,43 +752,131 @@ async function getEpisodeUrl(seriesUrl, season, episode) {
 
 /* -------------------- Stream extraction -------------------- */
 
-async function extractStreams(pageUrl, domain) {
-  const page = await fetchText(pageUrl);
-  const nodes = parseHtml(page.text);
-  const streams = [];
+function collectMediaUrls(html, baseUrl) {
+  const source = String(html || "");
+  const nodes = parseHtml(source);
+  const found = [];
 
-  const sources = nodes.filter(node => node.tag === "source");
+  function add(rawUrl, typeHint, titleHint) {
+    const url = absoluteUrl(rawUrl, baseUrl);
+    if (!url || !/^https?:\/\//i.test(url)) return;
 
-  console.log("[Z3ter] Source elements found:", sources.length);
-
-  for (const source of sources) {
-    const parent = source.parent;
-
-    const isVideoSource =
-      (parent && parent.tag === "video") ||
-      (parent && parent.parent && parent.parent.tag === "video");
-
-    if (!isVideoSource) continue;
-
-    const url = absoluteUrl(
-      getAttribute(source.attrs, "src"),
-      page.url || pageUrl
-    );
-
-    if (!url || !/^https?:\/\//i.test(url)) continue;
-
-    const type = getAttribute(source.attrs, "type").toLowerCase();
     const lower = url.toLowerCase();
+    const type = String(typeHint || "").toLowerCase();
 
-    let format = "";
+    if (
+      !/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])/i.test(lower) &&
+      !/mpegurl|dash|video\/mp4/.test(type)
+    ) return;
 
-    if (/\.m3u8(?:$|[?#])/.test(lower) || type.includes("mpegurl")) {
-      format = "HLS";
-    } else if (/\.mpd(?:$|[?#])/.test(lower) || type.includes("dash")) {
-      format = "DASH";
-    } else if (/\.mp4(?:$|[?#])/.test(lower) || type.includes("mp4")) {
-      format = "MP4";
+    found.push({ url, type, title: titleHint || "" });
+  }
+
+  for (const node of nodes) {
+    if (node.tag === "source") {
+      add(
+        getAttribute(node.attrs, "src") || getAttribute(node.attrs, "data-src"),
+        getAttribute(node.attrs, "type"),
+        getAttribute(node.attrs, "title")
+      );
+    } else if (node.tag === "video") {
+      add(
+        getAttribute(node.attrs, "src") || getAttribute(node.attrs, "data-src"),
+        "video/mp4",
+        ""
+      );
     }
+  }
+
+  const normalized = source
+    .replace(/\\\//g, "/")
+    .replace(/&amp;/gi, "&")
+    .replace(/\\u0026/gi, "&");
+
+  const directPattern =
+    /https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4)(?:\?[^"'\\\s<>]*)?/gi;
+
+  let match;
+  while ((match = directPattern.exec(normalized)) !== null) add(match[0], "", "");
+
+  const configPattern =
+    /["'](?:file|src|url|source|hls|dash)["']\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4)(?:\?[^"']*)?)["']/gi;
+
+  while ((match = configPattern.exec(normalized)) !== null) add(match[1], "", "");
+
+  return found;
+}
+
+async function extractStreams(pageUrl, domain) {
+  const visited = new Set();
+  const gathered = [];
+
+  async function inspect(url, depth, referer) {
+    if (!url || visited.has(url) || depth > 2) return;
+    visited.add(url);
+
+    let page;
+    try {
+      page = await fetchText(url);
+    } catch (error) {
+      console.log("[Z3ter] Player page fetch failed:", url, error.message || String(error));
+      return;
+    }
+
+    const finalUrl = page.url || url;
+    const media = collectMediaUrls(page.text, finalUrl);
+
+    for (const item of media) {
+      gathered.push({ url: item.url, referer: referer || finalUrl });
+    }
+
+    if (depth >= 2) return;
+
+    const nodes = parseHtml(page.text);
+    const frames = nodes.filter(node => node.tag === "iframe");
+    const frameUrls = [];
+
+    for (const frame of frames) {
+      const frameUrl = absoluteUrl(
+        getAttribute(frame.attrs, "src") || getAttribute(frame.attrs, "data-src"),
+        finalUrl
+      );
+
+      if (!frameUrl) continue;
+
+      let host = "";
+      try { host = new URL(frameUrl).hostname.toLowerCase(); } catch (_) { continue; }
+
+      if (/doubleclick|googlesyndication|googleadservices|facebook|twitter|tiktok|adsystem/i.test(host)) {
+        continue;
+      }
+
+      frameUrls.push(frameUrl);
+    }
+
+    await mapLimit(
+      [...new Set(frameUrls)].slice(0, 3),
+      2,
+      frameUrl => inspect(frameUrl, depth + 1, finalUrl)
+    );
+  }
+
+  await inspect(pageUrl, 0, pageUrl);
+
+  const unique = gathered.filter(
+    (item, index, all) => all.findIndex(other => other.url === item.url) === index
+  );
+
+  const streams = unique.map(item => {
+    const lower = item.url.toLowerCase();
+
+    const format = /\.m3u8(?:$|[?#])/.test(lower)
+      ? "HLS"
+      : /\.mpd(?:$|[?#])/.test(lower)
+        ? "DASH"
+        : /\.mp4(?:$|[?#])/.test(lower)
+          ? "MP4"
+          : "";
 
     const quality = /1080/.test(lower)
       ? "1080p"
@@ -777,27 +886,20 @@ async function extractStreams(pageUrl, domain) {
           ? "480p"
           : "auto";
 
-    streams.push({
+    return {
       name: PROVIDER_NAME + " - AlooyTV",
-      title:
-        "AlooyTV | " + quality +
-        (format ? " | " + format : ""),
-      url,
+      title: "AlooyTV | " + quality + (format ? " | " + format : ""),
+      url: item.url,
       quality,
       headers: {
-        Referer: domain + "/",
+        Referer: item.referer || domain + "/",
         "User-Agent": USER_AGENT
       }
-    });
-  }
+    };
+  });
 
-  const unique = streams.filter(
-    (stream, index, all) =>
-      all.findIndex(item => item.url === stream.url) === index
-  );
-
-  console.log("[Z3ter] Valid streams extracted:", unique.length);
-  return unique;
+  console.log("[Z3ter] Player pages inspected:", visited.size, "| media URLs:", unique.length);
+  return streams;
 }
 
 /* -------------------- Nuvio entry point -------------------- */
@@ -807,26 +909,18 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   try {
     if (!tmdbId || !["movie", "tv"].includes(mediaType)) {
-      console.log("[Z3ter] Invalid input:", {
-        tmdbId,
-        mediaType,
-        season,
-        episode
-      });
-
+      console.log("[Z3ter] Invalid input:", { tmdbId, mediaType, season, episode });
       return [];
     }
 
     stage = "domain discovery";
-    const domain = await getAlooyDomain();
-
+    let domain = await getAlooyDomain(mediaType, false);
     console.log("[Z3ter] Active domain:", domain);
 
     stage = "TMDB API title lookup";
     const tmdbTitles = await getTmdbTitles(tmdbId, mediaType);
     const searchTitles = [...tmdbTitles];
 
-    // جلب أسماء elCinema بالتوازي المحدود.
     const aliasGroups = await mapLimit(
       tmdbTitles,
       3,
@@ -835,12 +929,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
     for (const aliases of aliasGroups) {
       for (const alias of aliases) {
-        if (
-          !searchTitles.some(
-            existing =>
-              normalizeTitle(existing) === normalizeTitle(alias)
-          )
-        ) {
+        if (!searchTitles.some(existing => normalizeTitle(existing) === normalizeTitle(alias))) {
           searchTitles.push(alias);
         }
       }
@@ -849,46 +938,26 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     console.log("[Z3ter] Titles to search:", searchTitles);
 
     stage = "AlooyTV search";
+    let allResults = await searchAlooyTitles(searchTitles, domain);
 
-    const allResults = [];
-    const seenUrls = new Set();
+    if (!allResults.length) {
+      try {
+        const refreshedDomain = await getAlooyDomain(mediaType, true);
 
-    // البحث عن العناوين بالتوازي بدلًا من انتظار كل عنوان منفردًا.
-    const resultGroups = await mapLimit(
-      searchTitles,
-      4,
-      async title => {
-        try {
-          return await searchAlooy(title, domain);
-        } catch (error) {
-          console.log(
-            "[Z3ter] Search failed for",
-            title + ":",
-            error.message || String(error)
-          );
-
-          return [];
+        if (refreshedDomain && refreshedDomain !== domain) {
+          console.log("[Z3ter] Viewing domain changed; retrying:", refreshedDomain);
+          domain = refreshedDomain;
+          allResults = await searchAlooyTitles(searchTitles, domain);
         }
-      }
-    );
-
-    for (const results of resultGroups) {
-      for (const result of results) {
-        if (!seenUrls.has(result.url)) {
-          seenUrls.add(result.url);
-          allResults.push(result);
-        }
+      } catch (error) {
+        console.log("[Z3ter] Domain refresh failed:", error.message || String(error));
       }
     }
 
     const match = chooseBestResult(allResults, searchTitles);
 
     if (!match) {
-      console.log(
-        "[Z3ter] No matching AlooyTV title. Candidates:",
-        allResults.length
-      );
-
+      console.log("[Z3ter] No matching AlooyTV title. Candidates:", allResults.length);
       return [];
     }
 
@@ -903,40 +972,26 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
     let playbackPage = match.url;
 
-if (mediaType === "tv") {
-  stage = "episode selection";
+    if (mediaType === "tv") {
+      stage = "episode selection";
 
-  if (episode == null) {
-    console.log("[Z3ter] TV request has no episode number.");
-    return [];
-  }
+      if (episode == null) {
+        console.log("[Z3ter] TV request has no episode number.");
+        return [];
+      }
 
-  playbackPage = await getEpisodeUrl(
-    match.url,
-    season,
-    episode
-  );
-
-  console.log("[Z3ter] Selected episode page:", playbackPage);
-
-} else if (mediaType === "movie") {
-  stage = "movie playback selection";
-
-  playbackPage = await getEpisodeUrl(
-    match.url,
-    1,
-    1
-  );
-
-  console.log("[Z3ter] Selected movie playback page:", playbackPage);
-}
+      playbackPage = await getEpisodeUrl(match.url, season, episode);
+      console.log("[Z3ter] Selected episode page:", playbackPage);
+    } else if (mediaType === "movie") {
+      stage = "movie playback selection";
+      playbackPage = match.url;
+      console.log("[Z3ter] Selected movie page:", playbackPage);
+    }
 
     stage = "stream extraction";
-
     const streams = await extractStreams(playbackPage, domain);
 
     console.log("[Z3ter] Finished. Stream count:", streams.length);
-
     return streams;
   } catch (error) {
     console.error(
