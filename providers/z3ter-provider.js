@@ -739,7 +739,7 @@ async function getEpisodeUrl(seriesUrl, season, episode) {
     node =>
       node.tag === "a" &&
       (hasClass(node, "btn-ep") ||
-       /episode|الحلقة|حلقة|الحلقه/i.test(nodeText(node)))
+       /episode|ep\s*#?\s*\d+|الحلقة|حلقة|الحلقه/i.test(nodeText(node)))
   );
 
   const candidates = episodeLinks
@@ -788,10 +788,11 @@ function collectMediaUrls(html, baseUrl) {
     const lower = url.toLowerCase();
     const type = String(typeHint || "").toLowerCase();
 
-    if (
-      !/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])|\.mkv(?:$|[?#])/i.test(lower) &&
-      !/mpegurl|dash|video\/mp4/.test(type)
-    ) return;
+    // Never return an embed/player webpage as a playable stream.
+    // Nuvio must receive a real media-file URL, not a MIME hint from a <video> tag.
+    if (!/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])|\.mkv(?:$|[?#])/i.test(lower)) {
+      return;
+    }
 
     found.push({ url, type, title: titleHint || "" });
   }
@@ -828,7 +829,9 @@ function collectMediaUrls(html, baseUrl) {
 
   while ((match = configPattern.exec(normalized)) !== null) add(match[1], "", "");
 
-  return found;
+  return found.filter(
+    (item, index, all) => all.findIndex(other => other.url === item.url) === index
+  );
 }
 
 async function extractStreams(pageUrl, domain) {
@@ -843,7 +846,7 @@ async function extractStreams(pageUrl, domain) {
     try {
       page = await fetchText(url);
     } catch (error) {
-      console.log("[Z3ter] Player page fetch failed:", url, error.message || String(error));
+      console.log("[Z3ter] Source page fetch failed:", url, error.message || String(error));
       return;
     }
 
@@ -851,7 +854,9 @@ async function extractStreams(pageUrl, domain) {
     const media = collectMediaUrls(page.text, finalUrl);
 
     for (const item of media) {
-      gathered.push({ url: item.url, referer: referer || finalUrl });
+      // Only the actual media file is passed to Nuvio.
+      // The iframe/embed URL itself is never added as a stream.
+      gathered.push({ url: item.url, referer: finalUrl });
     }
 
     if (depth >= 2) return;
@@ -868,10 +873,13 @@ async function extractStreams(pageUrl, domain) {
 
       if (!frameUrl) continue;
 
-      let host = "";
-      try { host = new URL(frameUrl).hostname.toLowerCase(); } catch (_) { continue; }
+      let parsed;
+      try { parsed = new URL(frameUrl); } catch (_) { continue; }
 
-      if (/doubleclick|googlesyndication|googleadservices|facebook|twitter|tiktok|adsystem/i.test(host)) {
+      if (!/^https?:$/.test(parsed.protocol)) continue;
+
+      const host = parsed.hostname.toLowerCase();
+      if (/doubleclick|googlesyndication|googleadservices|facebook|twitter|tiktok|adsystem|popads|adsterra/i.test(host)) {
         continue;
       }
 
@@ -904,13 +912,17 @@ async function extractStreams(pageUrl, domain) {
             ? "MKV"
             : "";
 
-    const quality = /1080/.test(lower)
-      ? "1080p"
-      : /720/.test(lower)
-        ? "720p"
-        : /480/.test(lower)
-          ? "480p"
-          : "auto";
+    const quality = /2160|4k/.test(lower)
+      ? "2160p"
+      : /1440/.test(lower)
+        ? "1440p"
+        : /1080/.test(lower)
+          ? "1080p"
+          : /720/.test(lower)
+            ? "720p"
+            : /480/.test(lower)
+              ? "480p"
+              : "auto";
 
     return {
       name: PROVIDER_NAME + " - AlooyTV",
@@ -924,7 +936,7 @@ async function extractStreams(pageUrl, domain) {
     };
   });
 
-  console.log("[Z3ter] Player pages inspected:", visited.size, "| media URLs:", unique.length);
+  console.log("[Z3ter] Source pages inspected:", visited.size, "| direct media URLs:", unique.length);
   return streams;
 }
 
