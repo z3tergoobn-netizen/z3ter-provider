@@ -1,4 +1,3 @@
-
 "use strict";
 
 /**
@@ -224,7 +223,8 @@ function extractExternalRedirect(html, baseUrl) {
   for (const anchor of anchors) {
     const href = getAttribute(anchor, "href");
     const label = stripTags(anchor);
-    if (href && /(شاهد|مشاهدة|ابدأ|watch|stream|enter)/i.test(label)) candidates.push(href);
+    if (href && (/(شاهد|مشاهدة|ابدأ|أحدث\s*الحلقات|رمضان|watch|stream|enter)/i.test(label) ||
+        /(alooy|ilooy|joootv)/i.test(href))) candidates.push(href);
   }
 
   const frames = source.match(/<(?:iframe|embed)\b[^>]*>/gi) || [];
@@ -250,7 +250,7 @@ async function getAlooyDomain(forceRefresh) {
     return cachedDomain;
   }
 
-  const landingPages = [ALOOY_OFFICIAL + "/", ALOOY_OLD_LINKS];
+  const landingPages = [ALOOY_OLD_LINKS, ALOOY_OFFICIAL + "/"];
   for (const landingUrl of landingPages) {
     try {
       const page = await fetchText(landingUrl);
@@ -361,17 +361,27 @@ function parseAlooyResults(html, baseUrl) {
   const source = String(html || "");
   const results = [];
   const seen = new Set();
+  const preferredAnchors = [];
+  const cardRegex = /<div\b(?=[^>]*class\s*=\s*["'][^"']*\bmovie-title\b[^"']*["'])[^>]*>([\s\S]*?)<\/div>/gi;
+  let cardMatch;
+  while ((cardMatch = cardRegex.exec(source)) !== null) {
+    const inside = cardMatch[1];
+    const aRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let aMatch;
+    while ((aMatch = aRegex.exec(inside)) !== null) preferredAnchors.push(aMatch);
+  }
   const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   let match;
+  const anchorsToParse = preferredAnchors.length ? preferredAnchors : Array.from(source.matchAll(anchorRegex));
 
-  while ((match = anchorRegex.exec(source)) !== null) {
+  for (const anchorMatch of anchorsToParse) {
+    match = anchorMatch;
     const attrs = match[1];
     const inner = match[2];
     const title = stripTags(
       getAttribute(attrs, "title") ||
       getAttribute(attrs, "aria-label") ||
-      getAttribute(attrs, "data-title") ||
-      inner
+      getAttribute(attrs, "data-title") || inner
     );
     const rawUrl = getAttribute(attrs, "href") ||
       getAttribute(attrs, "data-href") ||
@@ -719,13 +729,24 @@ async function getEpisodeUrl(seriesUrl, season, episode, domain) {
     );
   }
 
+  const sibling = candidates.find(item => item.url !== selected.url);
+  const episodeData = {
+    url: selected.url,
+    // The reference CloudStream provider sends another episode URL as Referer
+    // when requesting the selected episode. This is not the site root.
+    referer: sibling ? sibling.url : seriesUrl,
+    season: selected.season,
+    episode: selected.episode
+  };
+
   console.log(
     "[Z3ter] Selected AlooyTV episode:",
     "S" + selected.season + "E" + selected.episode,
     selected.label,
-    selected.url
+    selected.url,
+    "| referer:", episodeData.referer
   );
-  return selected.url;
+  return episodeData;
 }
 
 /* -------------------- Direct stream extraction -------------------- */
@@ -796,7 +817,7 @@ function collectMediaUrls(html, baseUrl) {
   return found;
 }
 
-async function extractStreams(pageUrl, domain) {
+async function extractStreams(pageUrl, domain, pageReferer) {
   const visited = new Set();
   const gathered = [];
 
@@ -807,7 +828,9 @@ async function extractStreams(pageUrl, domain) {
     let page;
     try {
       page = await fetchText(url, {
-        Referer: referer || domain + "/"
+        Referer: referer || pageReferer || domain + "/",
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "ar-IQ,ar;q=0.9,en-US;q=0.8,en;q=0.7"
       });
     } catch (error) {
       console.log("[Z3ter] Playback page failed:", url, error.message || String(error));
@@ -816,7 +839,8 @@ async function extractStreams(pageUrl, domain) {
 
     const finalUrl = page.url || url;
     const media = collectMediaUrls(page.text, finalUrl);
-    for (const item of media) gathered.push({ url: item.url, referer: finalUrl });
+    const videoReferer = getOrigin(finalUrl, domain) + "/";
+    for (const item of media) gathered.push({ url: item.url, referer: videoReferer || finalUrl });
 
     if (depth >= 2) return;
 
@@ -961,13 +985,16 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     );
 
     let playbackPage = selected.url;
+    let playbackReferer = selected.url;
     if (mediaType === "tv") {
       stage = "season/episode selection";
-      playbackPage = await getEpisodeUrl(selected.url, season, episode, domain);
+      const episodeData = await getEpisodeUrl(selected.url, season, episode, domain);
+      playbackPage = episodeData.url;
+      playbackReferer = episodeData.referer;
     }
 
     stage = "stream extraction";
-    const streams = await extractStreams(playbackPage, domain);
+    const streams = await extractStreams(playbackPage, domain, playbackReferer);
     console.log("[Z3ter] Completed at", stage, "| stream count:", streams.length);
     return streams;
   } catch (error) {
