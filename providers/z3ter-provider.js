@@ -1,3 +1,4 @@
+
 "use strict";
 
 /**
@@ -251,7 +252,9 @@ function getUrlOrigin(value, base) {
 
 function isOfficialAlooyHost(hostname) {
   const host = String(hostname || "").toLowerCase();
-  return host === "aloooytv.com" ||
+  return host === "ilooytv.ink" ||
+    host.endsWith(".ilooytv.ink") ||
+    host === "aloooytv.com" ||
     host.endsWith(".aloooytv.com") ||
     host === "fitnur.com" ||
     host.endsWith(".fitnur.com");
@@ -308,11 +311,35 @@ async function getAlooyDomain(mediaType, forceRefresh) {
     return cachedDomain;
   }
 
+  const tried = [];
+
+  // The official landing page publishes the current external viewing host.
+  try {
+    const page = await fetchText(ALOOY_OFFICIAL + "/");
+    const finalOrigin = getUrlOrigin(page.url || ALOOY_OFFICIAL, ALOOY_OFFICIAL);
+
+    if (finalOrigin && !isOfficialAlooyHost(new URL(finalOrigin).hostname)) {
+      cachedDomain = finalOrigin;
+      cachedDomainAt = Date.now();
+      console.log("[Z3ter] Viewing domain discovered from official homepage:", cachedDomain);
+      return cachedDomain;
+    }
+
+    const external = extractExternalRedirect(page.text, page.url || ALOOY_OFFICIAL);
+    if (external) {
+      cachedDomain = external;
+      cachedDomainAt = Date.now();
+      console.log("[Z3ter] Viewing domain discovered from official homepage link:", cachedDomain);
+      return cachedDomain;
+    }
+  } catch (error) {
+    tried.push("official homepage: " + (error.message || String(error)));
+    console.log("[Z3ter] Official homepage probe failed:", error.message || String(error));
+  }
+
   const routes = mediaType === "movie"
     ? ["/go/movies", "/go/watch", "/go/series"]
     : ["/go/series", "/go/watch", "/go/movies"];
-
-  const tried = [];
 
   for (const route of routes) {
     const url = ALOOY_OFFICIAL + route;
@@ -740,11 +767,8 @@ async function getEpisodeUrl(seriesUrl, season, episode) {
     throw new Error("Multiple links match episode " + wanted);
   }
 
-  if (candidates.length === 1) return candidates[0].url;
-
   if (!candidates.length) {
-    console.log("[Z3ter] No episode links detected; trying series page.");
-    return seriesUrl;
+    throw new Error("No episode links detected on the series page.");
   }
 
   throw new Error("Requested episode " + wanted + " was not found");
@@ -765,7 +789,7 @@ function collectMediaUrls(html, baseUrl) {
     const type = String(typeHint || "").toLowerCase();
 
     if (
-      !/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])/i.test(lower) &&
+      !/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])|\.mkv(?:$|[?#])/i.test(lower) &&
       !/mpegurl|dash|video\/mp4/.test(type)
     ) return;
 
@@ -794,13 +818,13 @@ function collectMediaUrls(html, baseUrl) {
     .replace(/\\u0026/gi, "&");
 
   const directPattern =
-    /https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4)(?:\?[^"'\\\s<>]*)?/gi;
+    /https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4|mkv)(?:\?[^"'\\\s<>]*)?/gi;
 
   let match;
   while ((match = directPattern.exec(normalized)) !== null) add(match[0], "", "");
 
   const configPattern =
-    /["'](?:file|src|url|source|hls|dash)["']\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4)(?:\?[^"']*)?)["']/gi;
+    /["'](?:file|src|url|source|hls|dash)["']\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4|mkv)(?:\?[^"']*)?)["']/gi;
 
   while ((match = configPattern.exec(normalized)) !== null) add(match[1], "", "");
 
@@ -876,7 +900,9 @@ async function extractStreams(pageUrl, domain) {
         ? "DASH"
         : /\.mp4(?:$|[?#])/.test(lower)
           ? "MP4"
-          : "";
+          : /\.mkv(?:$|[?#])/.test(lower)
+            ? "MKV"
+            : "";
 
     const quality = /1080/.test(lower)
       ? "1080p"
