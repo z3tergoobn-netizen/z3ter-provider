@@ -5,7 +5,7 @@
  */
 
 const PROVIDER_NAME = "Z3ter Provider";
-const ALOOY_OFFICIAL = "https://aloooytv.com";
+const ALOOY_OFFICIAL = "https://ilooytv.ink";
 const ALOOY_LINKS = "https://fitnur.com/alooytv";
 const ELCINEMA_SEARCH = "https://elcinema.com/search/work/";
 
