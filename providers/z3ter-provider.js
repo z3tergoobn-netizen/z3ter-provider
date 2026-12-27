@@ -1792,19 +1792,19 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     let playbackPage = selected.url;
     let playbackReferer = selected.url;
 
-    if (mediaType === "tv") {
-      stage = "season/episode selection";
+    if (mediaType === "tv" || mediaType === "movie") {
+  stage = "season/episode selection";
 
-      const episodeData = await getEpisodeUrl(
-        selected.url,
-        season,
-        episode,
-        domain
-      );
+  const episodeData = await getEpisodeUrl(
+    selected.url,
+    mediaType === "movie" ? 1 : season,
+    mediaType === "movie" ? 1 : episode,
+    domain
+  );
 
-      playbackPage = episodeData.url;
-      playbackReferer = episodeData.referer;
-    }
+  playbackPage = episodeData.url;
+  playbackReferer = episodeData.referer;
+}
 
     stage = "stream extraction";
 
