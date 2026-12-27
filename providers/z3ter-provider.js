@@ -1,14 +1,13 @@
 "use strict";
 
 /**
- * ©© This project is just a test made by AI
+ *   ©© This project is just a test made by AI
  */
 
 const PROVIDER_NAME = "Z3ter Provider";
 const ALOOY_OFFICIAL = "https://ilooytv.ink";
-const ALOOY_LINKS = "https://fitnur.com/alooytv";
+const ALOOY_OLD_LINKS = "https://fitnur.com/alooytv";
 const ELCINEMA_SEARCH = "https://elcinema.com/search/work/";
-
 const TMDB_API_KEY = "09c002491851747716f94bd211a6681b";
 
 const USER_AGENT =
@@ -18,51 +17,65 @@ const USER_AGENT =
 
 let cachedDomain = null;
 let cachedDomainAt = 0;
-let cachedSiteMap = null;
-let cachedSiteMapAt = 0;
-const SITE_MAP_TTL_MS = 5 * 60 * 1000;
-const DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
 
-const requestCache = new Map();
+const DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const requestCache = new Map();
+
+/* =========================================================
+   CACHE AND CONCURRENCY
+========================================================= */
 
 async function withCache(key, ttlMs, loader) {
   const now = Date.now();
   const cached = requestCache.get(key);
 
-  if (cached && cached.expiresAt > now) return cached.promise;
+  if (cached && cached.expiresAt > now) {
+    return cached.promise;
+  }
 
   const promise = Promise.resolve().then(loader);
-  requestCache.set(key, { expiresAt: now + ttlMs, promise });
+
+  requestCache.set(key, {
+    expiresAt: now + ttlMs,
+    promise
+  });
 
   try {
     return await promise;
   } catch (error) {
-    if (requestCache.get(key)?.promise === promise) requestCache.delete(key);
+    if (requestCache.get(key)?.promise === promise) {
+      requestCache.delete(key);
+    }
     throw error;
   }
 }
 
 async function mapLimit(items, limit, mapper) {
   const results = new Array(items.length);
-  let nextIndex = 0;
+  let next = 0;
 
   const workers = Array.from(
     { length: Math.min(limit, items.length) },
     async () => {
       while (true) {
-        const index = nextIndex++;
+        const index = next++;
+
         if (index >= items.length) return;
+
         results[index] = await mapper(items[index], index);
       }
     }
   );
 
   await Promise.all(workers);
+
   return results;
 }
 
-/* -------------------- Text utilities -------------------- */
+/* =========================================================
+   TEXT AND URL UTILITIES
+========================================================= */
 
 function decodeHtml(value) {
   return String(value || "")
@@ -72,8 +85,12 @@ function decodeHtml(value) {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
+    .replace(/&#(\d+);/g, (_, n) =>
+      String.fromCharCode(Number(n))
+    )
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
+      String.fromCharCode(parseInt(n, 16))
+    );
 }
 
 function stripTags(value) {
@@ -85,15 +102,13 @@ function stripTags(value) {
   ).replace(/\s+/g, " ").trim();
 }
 
-function getAttribute(tag, name) {
+function getAttribute(attributes, name) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = String(tag || "").match(
+
+  const match = String(attributes || "").match(
     new RegExp(
-      "\\b" + escaped +
-      "\\s*=\\s*(?:" +
-      '"([^"]*)"' +
-      "|'([^']*)'" +
-      "|([^\\s>]+))",
+      "\\b" + escaped + "\\s*=\\s*(?:" +
+      '"([^"]*)"' + "|'([^']*)'|([^\\s>]+))",
       "i"
     )
   );
@@ -103,12 +118,29 @@ function getAttribute(tag, name) {
     : "";
 }
 
-function absoluteUrl(url, base) {
-  const value = decodeHtml(String(url || "").trim());
-  if (!value || /^(data:|blob:|javascript:)/i.test(value)) return "";
+function absoluteUrl(rawUrl, baseUrl) {
+  const value = decodeHtml(String(rawUrl || "").trim());
+
+  if (!value || /^(?:data:|blob:|javascript:|mailto:)/i.test(value)) {
+    return "";
+  }
 
   try {
-    return new URL(value, base).href;
+    const url = new URL(value, baseUrl);
+
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "";
+    }
+
+    return url.href;
+  } catch (_) {
+    return "";
+  }
+}
+
+function getOrigin(value, baseUrl) {
+  try {
+    return new URL(value, baseUrl).origin;
   } catch (_) {
     return "";
   }
@@ -122,348 +154,597 @@ function normalizeTitle(value) {
     .replace(/ى/g, "ي")
     .replace(/\b(?:مدبلج|مترجم|كامل|حصريا|الحلقه|الحلقة)\b/g, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-/* -------------------- HTTP -------------------- */
+function getSeasonNumber(value) {
+  const text = stripTags(value).toLowerCase();
 
-async function fetchText(url, requestOptions) {
-  const options = requestOptions || {};
+  let match = text.match(
+    /\b(?:season|s)\s*[-_.#]*\s*0*(\d{1,2})\b/i
+  );
+
+  if (match) return Number(match[1]);
+
+  match = text.match(
+    /\bpart\s*[-_.#]*\s*0*(\d{1,2})\b/i
+  );
+
+  if (match) return Number(match[1]);
+
+  match = text.match(
+    /(?:الموسم|موسم|الجزء|جزء|ج)\s*[-:#]?\s*(\d{1,2})/i
+  );
+
+  if (match) return Number(match[1]);
+
+  const ordinals = [
+    [/الأول|الاول|الأولى|الاولى/, 1],
+    [/الثاني|الثانى|الثانية/, 2],
+    [/الثالث|الثالثة/, 3],
+    [/الرابع|الرابعة/, 4],
+    [/الخامس|الخامسة/, 5],
+    [/السادس|السادسة/, 6],
+    [/السابع|السابعة/, 7],
+    [/الثامن|الثامنة/, 8],
+    [/التاسع|التاسعة/, 9],
+    [/العاشر|العاشرة/, 10]
+  ];
+
+  if (/(الموسم|موسم|الجزء|جزء)/i.test(text)) {
+    for (const item of ordinals) {
+      if (item[0].test(text)) return item[1];
+    }
+  }
+
+  return null;
+}
+
+/* =========================================================
+   HTTP
+========================================================= */
+
+async function fetchText(url, extraHeaders) {
   const response = await fetch(url, {
-    ...options,
-    headers: {
+    method: "GET",
+
+    headers: Object.assign({
       "User-Agent": USER_AGENT,
       "Accept": "text/html,application/xhtml+xml,application/json,*/*",
-      "Accept-Language": "ar,en;q=0.9",
-      ...(options.headers || {})
-    },
+      "Accept-Language": "ar,en;q=0.9"
+    }, extraHeaders || {}),
+
     redirect: "follow"
   });
 
-  if (!response.ok) throw new Error("HTTP " + response.status + " for " + url);
+  if (!response || !response.ok) {
+    throw new Error(
+      "HTTP " +
+      (response ? response.status : "NO_RESPONSE") +
+      " for " + url
+    );
+  }
 
   return {
     text: await response.text(),
     url: response.url || url,
-    contentType: response.headers.get("content-type") || ""
+    contentType:
+      response.headers && response.headers.get
+        ? response.headers.get("content-type") || ""
+        : ""
   };
 }
 
-/* -------------------- Simple HTML parser -------------------- */
+async function fetchJson(url) {
+  const response = await fetch(url, {
+    method: "GET",
 
-function parseHtml(html) {
+    headers: {
+      "User-Agent": USER_AGENT,
+      "Accept": "application/json"
+    },
+
+    redirect: "follow"
+  });
+
+  if (!response || !response.ok) {
+    throw new Error(
+      "HTTP " +
+      (response ? response.status : "NO_RESPONSE") +
+      " for " + url
+    );
+  }
+
+  return response.json();
+}
+
+/* =========================================================
+   OFFICIAL ALOOYTV DOMAIN DISCOVERY
+========================================================= */
+
+function isOfficialAlooyHost(hostname) {
+  const host = String(hostname || "")
+    .toLowerCase()
+    .replace(/\.$/, "");
+
+  return (
+    host === "ilooytv.ink" ||
+    host === "ilooytv.com" ||
+    host === "aloooytv.com" ||
+    host === "alooytv.com" ||
+    host === "fitnur.com" ||
+    host.endsWith(".fitnur.com")
+  );
+}
+
+function isIgnoredLandingLink(url) {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+
+    return (
+      /(^|\.)(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|x\.com|snapchat\.com|telegram\.org|t\.me|facebook\.com|fb\.com)$/i.test(host) ||
+      /(^|\.)blog\./i.test(host) ||
+      /ialooytv\.com$/i.test(host) ||
+      /\/(?:support|contact|privacy|about)(?:\/|$)/i.test(parsed.pathname)
+    );
+  } catch (_) {
+    return true;
+  }
+}
+
+/**
+ * Analyze the official landing page.
+ *
+ * Signals:
+ * - Main watch button.
+ * - Content/category links.
+ * - Preconnect and DNS-prefetch.
+ * - Redirect hints.
+ *
+ * The domain name itself is not used as a requirement.
+ */
+
+function collectLandingCandidates(html, baseUrl) {
   const source = String(html || "");
-  const nodes = [];
-  const stack = [];
-  const tokenPattern = /<!--[\s\S]*?-->|<![^>]*>|<\/?[a-zA-Z][^>]*>/g;
+  const scores = new Map();
 
-  const voidTags = new Set([
-    "area", "base", "br", "col", "embed", "hr",
-    "img", "input", "link", "meta", "param",
-    "source", "track", "wbr"
-  ]);
+  function add(raw, points, reason) {
+    const url = absoluteUrl(raw, baseUrl);
+
+    if (!url || isIgnoredLandingLink(url)) return;
+
+    const origin = getOrigin(url, baseUrl);
+
+    if (!origin) return;
+
+    if (isOfficialAlooyHost(new URL(origin).hostname)) {
+      return;
+    }
+
+    const current = scores.get(origin) || {
+      origin,
+      score: 0,
+      reasons: []
+    };
+
+    current.score += points;
+    current.reasons.push(reason);
+
+    scores.set(origin, current);
+  }
+
+  /* ---------- Anchor analysis ---------- */
+
+  const anchorRegex =
+    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
 
   let match;
 
-  while ((match = tokenPattern.exec(source)) !== null) {
-    const token = match[0];
-    if (token.startsWith("<!--") || token.startsWith("<!")) continue;
+  while ((match = anchorRegex.exec(source)) !== null) {
+    const attrs = match[1];
+    const inner = match[2];
 
-    const closing = /^<\//.test(token);
-    const tagMatch = token.match(/^<\/?([a-zA-Z][\w:-]*)/);
-    if (!tagMatch) continue;
+    const href =
+      getAttribute(attrs, "href") ||
+      getAttribute(attrs, "data-href") ||
+      getAttribute(attrs, "data-url");
 
-    const tag = tagMatch[1].toLowerCase();
+    if (!href) continue;
 
-    if (closing) {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].tag === tag) {
-          stack[i].end = tokenPattern.lastIndex;
-          stack[i].inner = source.slice(stack[i].openEnd, match.index);
-          stack.length = i;
-          break;
-        }
-      }
+    const label = stripTags(
+      getAttribute(attrs, "aria-label") ||
+      getAttribute(attrs, "title") ||
+      inner
+    );
+
+    const classes = getAttribute(attrs, "class").toLowerCase();
+    const id = getAttribute(attrs, "id").toLowerCase();
+
+    const context = classes + " " + id;
+
+    // Main watch CTA.
+    if (
+      /(شاهد|مشاهدة|شاهد المسلسلات الآن|watch now|watch series|enter site)/i.test(label) ||
+      /\b(?:btn|button|cta|primary)\b/.test(context)
+    ) {
+      add(href, 100, "primary-watch-link");
       continue;
     }
 
-    const node = {
-      tag,
-      attrs: token,
-      start: match.index,
-      openEnd: tokenPattern.lastIndex,
-      end: null,
-      inner: "",
-      parent: stack.length ? stack[stack.length - 1] : null,
-      children: []
-    };
-
-    if (node.parent) node.parent.children.push(node);
-    nodes.push(node);
-
-    if (!voidTags.has(tag) && !/\/\s*>$/.test(token)) {
-      stack.push(node);
-    } else {
-      node.end = tokenPattern.lastIndex;
+    // Content sections and navigation.
+    if (
+      /(أحدث الحلقات|رمضان|مسلسلات|أفلام|تركية|فارسية|latest episodes|series|movies|genre)/i.test(label) ||
+      /\b(?:sec|section|genre|category|nav)\b/.test(context)
+    ) {
+      add(href, 35, "content-section-link");
     }
   }
 
-  for (const node of stack) {
-    node.end = source.length;
-    node.inner = source.slice(node.openEnd);
-  }
+  /* ---------- Preconnect analysis ---------- */
 
-  return nodes;
-}
+  const linkRegex = /<link\b([^>]*)>/gi;
 
-function hasClass(node, className) {
-  return getAttribute(node.attrs, "class").split(/\s+/).includes(className);
-}
+  while ((match = linkRegex.exec(source)) !== null) {
+    const attrs = match[1];
 
-function descendants(node, predicate) {
-  const found = [];
+    const rel = getAttribute(attrs, "rel").toLowerCase();
 
-  function visit(current) {
-    for (const child of current.children || []) {
-      if (predicate(child)) found.push(child);
-      visit(child);
+    if (!/(?:preconnect|dns-prefetch)/i.test(rel)) {
+      continue;
+    }
+
+    const href = getAttribute(attrs, "href");
+
+    if (href) {
+      add(href, 45, "preconnect");
     }
   }
 
-  visit(node);
-  return found;
+  /* ---------- Redirect hints ---------- */
+
+  const redirectPatterns = [
+    /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"';]+)[^"']*["']/ig,
+
+    /(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*["']([^"']+)["']/ig,
+
+    /location\s*\.\s*replace\s*\(\s*["']([^"']+)["']\s*\)/ig,
+
+    /location\s*\.\s*assign\s*\(\s*["']([^"']+)["']\s*\)/ig
+  ];
+
+  for (const pattern of redirectPatterns) {
+    while ((match = pattern.exec(source)) !== null) {
+      add(match[1], 15, "redirect-hint");
+    }
+  }
+
+  return Array.from(scores.values()).sort(
+    (a, b) => b.score - a.score
+  );
 }
 
-function nodeText(node) {
-  return stripTags(node && node.inner || "");
-}
+/**
+ * Visit a candidate domain and ensure it responds with a real page.
+ * The final response URL is used in case the candidate redirects again.
+ */
 
-function getNodeUrl(node, attribute, base) {
-  return absoluteUrl(getAttribute(node.attrs, attribute), base);
-}
-
-/* -------------------- AlooyTV domain discovery -------------------- */
-
-function getUrlOrigin(value, base) {
+async function validateViewingOrigin(origin, landingUrl) {
   try {
-    const parsed = new URL(value, base);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    return parsed.origin;
-  } catch (_) {
+    const page = await fetchText(origin + "/", {
+      Referer: landingUrl,
+      "Accept-Language": "ar,en;q=0.9"
+    });
+
+    const finalUrl = page.url || origin + "/";
+    const finalOrigin = getOrigin(finalUrl, origin);
+
+    if (!finalOrigin) return "";
+
+    if (
+      isOfficialAlooyHost(
+        new URL(finalOrigin).hostname
+      )
+    ) {
+      return "";
+    }
+
+    if (!page.text || page.text.length < 100) {
+      return "";
+    }
+
+    return finalOrigin;
+
+  } catch (error) {
+    console.log(
+      "[Z3ter] Candidate viewing origin failed:",
+      origin,
+      error.message || String(error)
+    );
+
     return "";
   }
 }
 
-function isOfficialAlooyHost(hostname) {
-  const host = String(hostname || "").toLowerCase();
-  return host === "aloooytv.com" ||
-    host.endsWith(".aloooytv.com") ||
-    host === "fitnur.com" ||
-    host.endsWith(".fitnur.com");
-}
+/**
+ * Discover the current domain from the official page.
+ */
 
-function extractExternalRedirect(html, baseUrl) {
-  const source = String(html || "");
-  const candidates = [];
+async function getAlooyDomain(forceRefresh) {
+  const now = Date.now();
 
-  const patterns = [
-    /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"';]+)[^"']*["']/ig,
-    /(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*["']([^"']+)["']/ig,
-    /location\s*\.\s*replace\s*\(\s*["']([^"']+)["']\s*\)/ig,
-    /(?:window\s*\.\s*)?location\s*\.\s*assign\s*\(\s*["']([^"']+)["']\s*\)/ig
+  if (
+    !forceRefresh &&
+    cachedDomain &&
+    now - cachedDomainAt < DOMAIN_CACHE_TTL_MS
+  ) {
+    return cachedDomain;
+  }
+
+  const landingPages = [
+    ALOOY_OFFICIAL + "/",
+    "https://ilooytv.com/",
+    "https://aloooytv.com/",
+    "https://alooytv.com/",
+    ALOOY_OLD_LINKS
   ];
 
-  for (const pattern of patterns) {
-    let match;
-    while ((match = pattern.exec(source)) !== null) {
-      candidates.push(decodeHtml(match[1].trim()));
-    }
-  }
+  let lastError = null;
 
-  const anchors = source.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
-  for (const anchor of anchors) {
-    const href = getAttribute(anchor, "href");
-    const label = stripTags(anchor);
-    if (href && /(شاهد|مشاهدة|ابدأ|watch|stream|enter)/i.test(label)) candidates.push(href);
-  }
-
-  const frames = source.match(/<iframe\b[^>]*>/gi) || [];
-  for (const frame of frames) {
-    const src = getAttribute(frame, "src");
-    if (src) candidates.push(src);
-  }
-
-  for (const candidate of candidates) {
-    const origin = getUrlOrigin(candidate, baseUrl);
-    if (!origin) continue;
-
+  for (const landingUrl of landingPages) {
     try {
-      const host = new URL(origin).hostname;
-      if (!isOfficialAlooyHost(host)) return origin;
-    } catch (_) {}
-  }
+      const page = await fetchText(landingUrl);
 
-  return "";
-}
+      const finalLandingUrl = page.url || landingUrl;
 
-async function getAlooyDomain(mediaType, forceRefresh) {
-  const now = Date.now();
-  if (!forceRefresh && cachedDomain && now - cachedDomainAt < DOMAIN_CACHE_TTL_MS) return cachedDomain;
+      const finalLandingOrigin = getOrigin(
+        finalLandingUrl,
+        landingUrl
+      );
 
-  // Prefer the live host published by Alooy's gateway.
-  try {
-    const gateway = await fetchText("https://ilooytv.ink/");
-    const html = String(gateway.text || "");
-    const hrefPattern = /href\s*=\s*["'](https?:\/\/[^"'<>]+)["']/gi;
-    let match;
-    while ((match = hrefPattern.exec(html)) !== null) {
-      const origin = getUrlOrigin(match[1], gateway.url || "https://ilooytv.ink/");
-      if (!origin) continue;
-      const host = new URL(origin).hostname.toLowerCase();
-      if (/(?:^|\.)(?:a|i)looy-?tv[^.]*\.(?:xyz|com|ink)$/i.test(host) ||
-          /(?:^|\.)alooytv\d*\.[a-z]{2,}$/i.test(host)) {
-        cachedDomain = origin.replace(/\/+$/, "");
-        cachedDomainAt = Date.now();
-        console.log("[Z3ter] Viewing domain discovered from gateway:", cachedDomain);
-        return cachedDomain;
+      // Legacy address may redirect directly to the viewing website.
+      if (
+        finalLandingOrigin &&
+        !isOfficialAlooyHost(
+          new URL(finalLandingOrigin).hostname
+        ) &&
+        page.text.length > 100
+      ) {
+        const validated = await validateViewingOrigin(
+          finalLandingOrigin,
+          landingUrl
+        );
+
+        if (validated) {
+          cachedDomain = validated;
+          cachedDomainAt = Date.now();
+
+          console.log(
+            "[Z3ter] Current AlooyTV domain from landing redirect:",
+            cachedDomain
+          );
+
+          return cachedDomain;
+        }
       }
-    }
-    const redirected = getUrlOrigin(gateway.url, "https://ilooytv.ink/");
-    if (redirected && !isOfficialAlooyHost(new URL(redirected).hostname)) {
-      cachedDomain = redirected.replace(/\/+$/, "");
-      cachedDomainAt = Date.now();
-      return cachedDomain;
-    }
-  } catch (error) {
-    console.log("[Z3ter] Gateway lookup failed:", error.message || String(error));
-  }
 
-  // Retain the original route and links-page discovery as a fallback.
-  const routes = mediaType === "movie"
-    ? ["/go/movies", "/go/watch", "/go/series"]
-    : ["/go/series", "/go/watch", "/go/movies"];
-  const tried = [];
+      const candidates = collectLandingCandidates(
+        page.text,
+        finalLandingUrl
+      );
 
-  for (const route of routes) {
-    const url = ALOOY_OFFICIAL + route;
-    try {
-      const page = await fetchText(url);
-      const finalOrigin = getUrlOrigin(page.url || url, ALOOY_OFFICIAL);
-      if (finalOrigin && !isOfficialAlooyHost(new URL(finalOrigin).hostname)) {
-        cachedDomain = finalOrigin.replace(/\/+$/, "");
-        cachedDomainAt = Date.now();
-        return cachedDomain;
+      console.log(
+        "[Z3ter] Landing-page candidates:",
+        candidates.slice(0, 6)
+      );
+
+      // Test candidates in score order.
+      for (const candidate of candidates.slice(0, 8)) {
+        const validated = await validateViewingOrigin(
+          candidate.origin,
+          finalLandingUrl
+        );
+
+        if (validated) {
+          cachedDomain = validated;
+          cachedDomainAt = Date.now();
+
+          console.log(
+            "[Z3ter] Current AlooyTV viewing domain:",
+            cachedDomain,
+            "| evidence:",
+            candidate.reasons.join(",")
+          );
+
+          return cachedDomain;
+        }
       }
-      const external = extractExternalRedirect(page.text, page.url || url);
-      if (external) {
-        cachedDomain = external.replace(/\/+$/, "");
-        cachedDomainAt = Date.now();
-        return cachedDomain;
-      }
-      tried.push(route + " remained on official host");
+
     } catch (error) {
-      tried.push(route + ": " + (error.message || String(error)));
-    }
-  }
+      lastError = error;
 
-  try {
-    const page = await fetchText(ALOOY_LINKS);
-    const external = extractExternalRedirect(page.text, page.url || ALOOY_LINKS);
-    if (external) {
-      cachedDomain = external.replace(/\/+$/, "");
-      cachedDomainAt = Date.now();
-      return cachedDomain;
+      console.log(
+        "[Z3ter] Official landing-page probe failed:",
+        landingUrl,
+        error.message || String(error)
+      );
     }
-  } catch (error) {
-    console.log("[Z3ter] Links page unavailable:", error.message || String(error));
   }
 
   cachedDomain = null;
   cachedDomainAt = 0;
-  throw new Error("Could not resolve AlooyTV viewing domain. " + tried.join(" | "));
+
+  throw new Error(
+    "Could not discover a valid AlooyTV viewing domain from its official landing page" +
+    (
+      lastError
+        ? ": " + (lastError.message || String(lastError))
+        : ""
+    )
+  );
 }
 
-/* -------------------- TMDB official API -------------------- */
+/* =========================================================
+   TMDB TITLE LOOKUP
+========================================================= */
 
 async function tmdbJson(path, language) {
   const url =
-    "https://api.themoviedb.org/3/" + path +
-    "?api_key=" + encodeURIComponent(TMDB_API_KEY) +
-    "&language=" + encodeURIComponent(language);
+    "https://api.themoviedb.org/3/" +
+    path +
+    "?api_key=" +
+    encodeURIComponent(TMDB_API_KEY) +
+    "&language=" +
+    encodeURIComponent(language || "en-US");
 
-  return withCache("tmdb:" + url, 30 * 60 * 1000, async () => {
-    const response = await fetch(url, {
-      headers: {
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT
-      },
-      redirect: "follow"
-    });
-
-    if (!response.ok) throw new Error("TMDB API HTTP " + response.status + " for " + path);
-    return response.json();
-  });
+  return withCache(
+    "tmdb:" + url,
+    30 * 60 * 1000,
+    () => fetchJson(url)
+  );
 }
 
 async function getTmdbTitles(tmdbId, mediaType) {
   const type = mediaType === "tv" ? "tv" : "movie";
   const id = encodeURIComponent(String(tmdbId));
+
   const titles = [];
 
   function addTitle(value) {
-    const title = stripTags(value || "").trim();
+    const title = stripTags(value || "");
+
+    if (!title) return;
+
     if (
-      title &&
-      !titles.some(existing => normalizeTitle(existing) === normalizeTitle(title))
-    ) titles.push(title);
+      !titles.some(
+        item => normalizeTitle(item) === normalizeTitle(title)
+      )
+    ) {
+      titles.push(title);
+    }
+  }
+
+  if (/^tt\d+$/i.test(String(tmdbId))) {
+    try {
+      const findUrl =
+        "https://api.themoviedb.org/3/find/" +
+        encodeURIComponent(String(tmdbId)) +
+        "?api_key=" +
+        encodeURIComponent(TMDB_API_KEY) +
+        "&external_source=imdb_id&language=en-US";
+
+      const found = await withCache(
+        "tmdb-find:" + findUrl,
+        30 * 60 * 1000,
+        () => fetchJson(findUrl)
+      );
+
+      const list = type === "tv"
+        ? (found.tv_results || found.movie_results || [])
+        : (found.movie_results || found.tv_results || []);
+
+      if (list[0] && list[0].id) {
+        return getTmdbTitles(String(list[0].id), type);
+      }
+
+    } catch (error) {
+      console.log(
+        "[Z3ter] TMDB IMDb lookup failed:",
+        error.message || String(error)
+      );
+    }
   }
 
   for (const language of ["ar-SA", "en-US"]) {
     try {
-      const data = await tmdbJson(type + "/" + id, language);
-      addTitle(type === "tv" ? data.name : data.title);
-      addTitle(type === "tv" ? data.original_name : data.original_title);
-      console.log("[Z3ter] TMDB " + language + ":", type === "tv" ? data.name : data.title);
+      const data = await tmdbJson(
+        type + "/" + id,
+        language
+      );
+
+      addTitle(
+        type === "tv" ? data.name : data.title
+      );
+
+      addTitle(
+        type === "tv"
+          ? data.original_name
+          : data.original_title
+      );
+
     } catch (error) {
-      console.error("[Z3ter] TMDB lookup " + language + ":", error.message || String(error));
+      console.log(
+        "[Z3ter] TMDB title lookup failed:",
+        language,
+        error.message || String(error)
+      );
     }
   }
 
   try {
-    const data = await tmdbJson(type + "/" + id + "/alternative_titles", "en-US");
-    const alternatives = type === "tv" ? (data.results || []) : (data.titles || []);
-    for (const item of alternatives) addTitle(item.title || item.name);
+    const data = await tmdbJson(
+      type + "/" + id + "/alternative_titles",
+      "en-US"
+    );
+
+    const alternatives = type === "tv"
+      ? (data.results || [])
+      : (data.titles || []);
+
+    for (const item of alternatives) {
+      addTitle(item.title || item.name);
+    }
+
   } catch (error) {
-    console.log("[Z3ter] TMDB alternative titles unavailable:", error.message || String(error));
+    console.log(
+      "[Z3ter] TMDB alternative titles unavailable:",
+      error.message || String(error)
+    );
   }
 
   if (!titles.length) {
-    throw new Error("TMDB returned no titles. Check the API key and TMDB ID.");
+    throw new Error(
+      "TMDB returned no searchable title for ID " + tmdbId
+    );
   }
 
   return titles;
 }
 
-/* -------------------- AlooyTV search -------------------- */
+/* =========================================================
+   ALOOYTV SEARCH
+========================================================= */
 
-function isLikelyAlooyWorkUrl(url, baseUrl) {
+function isLikelyWorkUrl(rawUrl, baseUrl) {
   try {
-    const parsed = new URL(url, baseUrl);
+    const url = new URL(rawUrl, baseUrl);
     const base = new URL(baseUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (parsed.hostname !== base.hostname) return false;
 
-    const path = parsed.pathname.toLowerCase();
+    if (
+      url.protocol !== "http:" &&
+      url.protocol !== "https:"
+    ) {
+      return false;
+    }
+
+    if (url.hostname !== base.hostname) {
+      return false;
+    }
+
+    const path = url.pathname.toLowerCase();
 
     if (
       path === "/" ||
       /\.(?:css|js|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|xml|json)$/i.test(path) ||
       /\/(?:search|category|categories|genre|genres|tag|page|login|register|contact|about|privacy|go|assets|static|wp-content|wp-admin)(?:\/|$)/i.test(path) ||
       /\/page\/\d+\/?$/i.test(path)
-    ) return false;
+    ) {
+      return false;
+    }
 
     return true;
+
   } catch (_) {
     return false;
   }
@@ -471,370 +752,536 @@ function isLikelyAlooyWorkUrl(url, baseUrl) {
 
 function parseAlooyResults(html, baseUrl) {
   const source = String(html || "");
-  const nodes = parseHtml(source);
+
   const results = [];
   const seen = new Set();
+  const preferredAnchors = [];
 
-  function add(anchor, titleOverride, urlOverride) {
-    const title = stripTags(
-      titleOverride ||
-      nodeText(anchor) ||
-      getAttribute(anchor.attrs, "title") ||
-      getAttribute(anchor.attrs, "aria-label") ||
-      getAttribute(anchor.attrs, "data-title")
-    );
+  const cardRegex =
+    /<div\b(?=[^>]*class\s*=\s*["'][^"']*\bmovie-title\b[^"']*["'])[^>]*>([\s\S]*?)<\/div>/gi;
 
-    const rawUrl = urlOverride ||
-      getAttribute(anchor.attrs, "href") ||
-      getAttribute(anchor.attrs, "data-href") ||
-      getAttribute(anchor.attrs, "data-url");
+  let cardMatch;
 
-    const url = absoluteUrl(rawUrl, baseUrl);
-    if (!title || !url || !isLikelyAlooyWorkUrl(url, baseUrl)) return;
+  while ((cardMatch = cardRegex.exec(source)) !== null) {
+    const inside = cardMatch[1];
 
-    const key = url.split("#")[0];
-    if (seen.has(key)) return;
-    seen.add(key);
+    const aRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
 
-    results.push({ title, url, poster: "" });
-  }
+    let aMatch;
 
-  // Prefer the work link inside Alooy's .movie-title block.
-  const movieTitleNodes = nodes.filter(node => node.tag === "div" && hasClass(node, "movie-title"));
-  for (const titleNode of movieTitleNodes) {
-    for (const anchor of descendants(titleNode, node => node.tag === "a")) add(anchor);
-  }
-
-  const containers = nodes.filter(
-    node =>
-      node.tag === "div" &&
-      (hasClass(node, "movie-container") ||
-       hasClass(node, "movie-card") ||
-       hasClass(node, "item") ||
-       hasClass(node, "film-card"))
-  );
-
-  for (const container of containers) {
-    const anchors = [
-      ...(container.tag === "a" ? [container] : []),
-      ...descendants(container, node => node.tag === "a")
-    ];
-
-    for (const anchor of anchors) {
-      add(
-        anchor,
-        getAttribute(anchor.attrs, "title") ||
-        getAttribute(anchor.attrs, "aria-label") ||
-        nodeText(anchor)
-      );
+    while ((aMatch = aRegex.exec(inside)) !== null) {
+      preferredAnchors.push(aMatch);
     }
   }
 
-  for (const anchor of nodes.filter(node => node.tag === "a")) add(anchor);
+  const anchorRegex =
+    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
 
+  const anchorsToParse = preferredAnchors.length
+    ? preferredAnchors
+    : Array.from(source.matchAll(anchorRegex));
+
+  for (const anchorMatch of anchorsToParse) {
+    const attrs = anchorMatch[1];
+    const inner = anchorMatch[2];
+
+    const title = stripTags(
+      getAttribute(attrs, "title") ||
+      getAttribute(attrs, "aria-label") ||
+      getAttribute(attrs, "data-title") ||
+      inner
+    );
+
+    const rawUrl =
+      getAttribute(attrs, "href") ||
+      getAttribute(attrs, "data-href") ||
+      getAttribute(attrs, "data-url");
+
+    const url = absoluteUrl(rawUrl, baseUrl);
+
+    if (
+      !title ||
+      !url ||
+      !isLikelyWorkUrl(url, baseUrl)
+    ) {
+      continue;
+    }
+
+    const key = url.replace(/#.*$/, "");
+
+    if (seen.has(key)) continue;
+
+    seen.add(key);
+
+    results.push({
+      title,
+      url
+    });
+  }
+
+  // JSON response fallback.
   if (!results.length) {
     try {
       const data = JSON.parse(source);
       const visited = new Set();
 
       function walk(value, depth) {
-        if (!value || typeof value !== "object" || depth > 8 || visited.has(value)) return;
+        if (
+          !value ||
+          typeof value !== "object" ||
+          depth > 8 ||
+          visited.has(value)
+        ) {
+          return;
+        }
+
         visited.add(value);
 
         if (!Array.isArray(value)) {
-          const title = value.title || value.name || value.label;
-          const rawUrl = value.url || value.link || value.href || value.permalink || value.watch_url;
-          if (title && rawUrl) {
-            add({ attrs: "", inner: "" }, title, absoluteUrl(rawUrl, baseUrl));
+          const title =
+            value.title ||
+            value.name ||
+            value.label;
+
+          const raw =
+            value.url ||
+            value.link ||
+            value.href ||
+            value.permalink ||
+            value.watch_url;
+
+          const url = absoluteUrl(raw, baseUrl);
+
+          if (
+            title &&
+            url &&
+            isLikelyWorkUrl(url, baseUrl)
+          ) {
+            const key = url.replace(/#.*$/, "");
+
+            if (!seen.has(key)) {
+              seen.add(key);
+
+              results.push({
+                title: stripTags(title),
+                url
+              });
+            }
           }
         }
 
-        const children = Array.isArray(value) ? value : Object.values(value);
-        for (const child of children) walk(child, depth + 1);
+        const children = Array.isArray(value)
+          ? value
+          : Object.values(value);
+
+        for (const child of children) {
+          walk(child, depth + 1);
+        }
       }
 
       walk(data, 0);
+
     } catch (_) {}
   }
 
   return results;
 }
 
+/* =========================================================
+   TITLE MATCHING
+========================================================= */
+
 function scoreTitle(candidateTitle, targetTitle) {
   const candidate = normalizeTitle(candidateTitle);
   const target = normalizeTitle(targetTitle);
 
   if (!candidate || !target) return 0;
+
   if (candidate === target) return 100;
 
-  if (candidate.startsWith(target) || target.startsWith(candidate)) return 82;
+  if (
+    candidate.startsWith(target) ||
+    target.startsWith(candidate)
+  ) {
+    return 84;
+  }
 
   const targetWords = target.split(" ").filter(Boolean);
-  const candidateWords = new Set(candidate.split(" ").filter(Boolean));
-  const common = targetWords.filter(word => candidateWords.has(word));
 
-  return targetWords.length ? (common.length / targetWords.length) * 70 : 0;
+  const candidateWords = new Set(
+    candidate.split(" ").filter(Boolean)
+  );
+
+  const common = targetWords.filter(
+    word => candidateWords.has(word)
+  );
+
+  return targetWords.length
+    ? (common.length / targetWords.length) * 70
+    : 0;
 }
 
-function chooseBestResult(results, targetTitles) {
+function chooseBestResult(results, targetTitles, mediaType, season) {
+  const requestedSeason =
+    mediaType === "tv" && season != null
+      ? Number(season)
+      : null;
+
+  const hasExactSeason =
+    requestedSeason != null &&
+    results.some(item =>
+      getSeasonNumber(item.title) === requestedSeason
+    );
+
   let best = null;
-  let bestScore = 0;
+  let bestScore = -1;
 
   for (const result of results) {
+    const candidateSeason =
+      mediaType === "tv"
+        ? getSeasonNumber(result.title)
+        : null;
+
+    // Do not resolve another season by mistake.
+    if (
+      requestedSeason != null &&
+      candidateSeason != null &&
+      candidateSeason !== requestedSeason
+    ) {
+      continue;
+    }
+
+    if (hasExactSeason && candidateSeason == null) {
+      continue;
+    }
+
+    let score = 0;
+
     for (const target of targetTitles) {
-      const score = scoreTitle(result.title, target);
-      if (score > bestScore) {
-        best = result;
-        bestScore = score;
-      }
+      score = Math.max(
+        score,
+        scoreTitle(result.title, target)
+      );
+    }
+
+    if (
+      requestedSeason != null &&
+      candidateSeason === requestedSeason
+    ) {
+      score += 35;
+    }
+
+    if (score > bestScore) {
+      best = result;
+      bestScore = score;
     }
   }
 
-  return bestScore >= 45 ? { ...best, score: bestScore } : null;
+  return best && bestScore >= 42
+    ? Object.assign({}, best, { score: bestScore })
+    : null;
 }
 
-/* -------------------- Homepage-driven site discovery -------------------- */
+function buildSearchQueries(titles, mediaType, season) {
+  const queries = [];
+  const seen = new Set();
 
-function classifyHomepageLink(label, href) {
-  const value = (String(label || "") + " " + String(href || "")).toLowerCase();
-  if (/(بحث|search|find)/i.test(value)) return "search";
-  if (/(مسلسل|مسلسلات|series|serial|tv-show)/i.test(value)) return "series";
-  if (/(فيلم|افلام|أفلام|movies|films)/i.test(value)) return "movies";
-  if (/(شاهد|مشاهدة|watch|play|stream)/i.test(value)) return "watch";
-  if (/(حلقات|الحلقات|episodes|latest-episodes)/i.test(value)) return "episodes";
-  return "other";
+  function add(value) {
+    const text = String(value || "").trim();
+    const key = normalizeTitle(text);
+
+    if (text && key && !seen.has(key)) {
+      seen.add(key);
+      queries.push(text);
+    }
+  }
+
+  if (
+    mediaType === "tv" &&
+    season != null &&
+    Number(season) > 0
+  ) {
+    const number = Number(season);
+    const padded = String(number).padStart(2, "0");
+
+    for (const title of titles.slice(0, 3)) {
+      add(title + " S" + padded);
+    }
+  }
+
+  for (const title of titles.slice(0, 12)) {
+    add(title);
+  }
+
+  return queries;
 }
 
-async function discoverAlooySite(domain, forceRefresh) {
-  const now = Date.now();
-  if (!forceRefresh && cachedSiteMap && cachedSiteMap.domain === domain &&
-      now - cachedSiteMapAt < SITE_MAP_TTL_MS) return cachedSiteMap;
+/* =========================================================
+   SEARCH FORM DISCOVERY
+========================================================= */
 
-  const home = await fetchText(domain + "/");
-  const nodes = parseHtml(home.text);
-  const discovered = {
-    domain,
-    homepage: home.url || domain + "/",
-    links: [],
-    searchForms: [],
-    searchLinks: [],
-    sections: { series: [], movies: [], watch: [], episodes: [] }
-  };
-  const seenLinks = new Set();
+/**
+ * Read the actual GET search form from the discovered viewing site.
+ * Do not assume a specific search route or query parameter.
+ */
 
-  for (const node of nodes) {
-    if (node.tag !== "a") continue;
-    const href = getNodeUrl(node, "href", discovered.homepage);
-    if (!href) continue;
-    let parsed;
-    try { parsed = new URL(href); } catch (_) { continue; }
-    if (parsed.origin !== new URL(discovered.homepage).origin) continue;
-    const label = nodeText(node) || getAttribute(node.attrs, "aria-label") || getAttribute(node.attrs, "title");
-    const kind = classifyHomepageLink(label, href);
-    if (!seenLinks.has(href)) {
-      seenLinks.add(href);
-      discovered.links.push({ href, label, kind });
-    }
-    if (kind === "search") discovered.searchLinks.push(href);
-    if (discovered.sections[kind]) discovered.sections[kind].push(href);
-  }
-
-  for (const form of nodes.filter(node => node.tag === "form")) {
-    const action = getNodeUrl(form, "action", discovered.homepage) || discovered.homepage;
-    let actionOrigin = "";
-    try { actionOrigin = new URL(action).origin; } catch (_) {}
-    if (actionOrigin !== new URL(discovered.homepage).origin) continue;
-
-    const fields = [];
-    for (const input of descendants(form, node => node.tag === "input" || node.tag === "textarea")) {
-      const name = getAttribute(input.attrs, "name");
-      const type = (getAttribute(input.attrs, "type") || "text").toLowerCase();
-      if (!name || ["submit", "button", "reset", "file", "image"].includes(type)) continue;
-      fields.push({ name, value: getAttribute(input.attrs, "value"), type });
-    }
-    const searchField = fields.find(field =>
-      /(^|[_-])(s|q|query|search|keyword|كلمة|بحث)($|[_-])/i.test(field.name) || field.type === "search"
-    );
-    const formText = nodeText(form) + " " + getAttribute(form.attrs, "class") + " " + getAttribute(form.attrs, "id");
-    if (searchField || /(search|بحث)/i.test(formText)) {
-      discovered.searchForms.push({
-        action,
-        method: (getAttribute(form.attrs, "method") || "get").toLowerCase(),
-        field: searchField ? searchField.name : "s",
-        fields
-      });
-    }
-  }
-
-  // Follow a small number of real homepage section links (series/movies/watch)
-  // and inspect their source too; many sites place the search form only inside a section.
-  const sectionPages = [...new Set([
-    ...discovered.sections.series,
-    ...discovered.sections.movies,
-    ...discovered.sections.watch,
-    ...discovered.sections.episodes
-  ])].slice(0, 8);
-
-  for (const sectionUrl of sectionPages) {
-    try {
-      const sectionPage = await fetchText(sectionUrl);
-      const sectionNodes = parseHtml(sectionPage.text);
-      for (const node of sectionNodes) {
-        if (node.tag === "a") {
-          const href = getNodeUrl(node, "href", sectionPage.url || sectionUrl);
-          if (!href) continue;
-          const kind = classifyHomepageLink(nodeText(node), href);
-          if (kind === "search" && !discovered.searchLinks.includes(href)) discovered.searchLinks.push(href);
-        }
-      }
-      for (const form of sectionNodes.filter(node => node.tag === "form")) {
-        const action = getNodeUrl(form, "action", sectionPage.url || sectionUrl) || sectionPage.url || sectionUrl;
-        let actionOrigin = "";
-        try { actionOrigin = new URL(action).origin; } catch (_) {}
-        if (actionOrigin !== new URL(discovered.homepage).origin) continue;
-        const fields = [];
-        for (const input of descendants(form, node => node.tag === "input" || node.tag === "textarea")) {
-          const name = getAttribute(input.attrs, "name");
-          const type = (getAttribute(input.attrs, "type") || "text").toLowerCase();
-          if (!name || ["submit", "button", "reset", "file", "image"].includes(type)) continue;
-          fields.push({ name, value: getAttribute(input.attrs, "value"), type });
-        }
-        const searchField = fields.find(field =>
-          /(^|[_-])(s|q|query|search|keyword|كلمة|بحث)($|[_-])/i.test(field.name) || field.type === "search"
-        );
-        const formText = nodeText(form) + " " + getAttribute(form.attrs, "class") + " " + getAttribute(form.attrs, "id");
-        if (searchField || /(search|بحث)/i.test(formText)) {
-          const candidate = {
-            action,
-            method: (getAttribute(form.attrs, "method") || "get").toLowerCase(),
-            field: searchField ? searchField.name : "s",
-            fields
-          };
-          if (!discovered.searchForms.some(item => item.action === candidate.action && item.field === candidate.field)) {
-            discovered.searchForms.push(candidate);
-          }
-        }
-      }
-    } catch (error) {
-      console.log("[Z3ter] Section inspection failed:", sectionUrl, error.message || String(error));
-    }
-  }
-
-  // Some themes expose the search route as a navigation link rather than a form.
-  discovered.searchLinks = [...new Set(discovered.searchLinks)];
-  for (const key of Object.keys(discovered.sections)) {
-    discovered.sections[key] = [...new Set(discovered.sections[key])];
-  }
-
-  cachedSiteMap = discovered;
-  cachedSiteMapAt = Date.now();
-  console.log("[Z3ter] Homepage inspected:", discovered.homepage,
-    "| links:", discovered.links.length,
-    "| search forms:", discovered.searchForms.length,
-    "| search links:", discovered.searchLinks.length);
-  console.log("[Z3ter] Discovered homepage navigation:", discovered.links.map(item => ({
-    label: item.label, kind: item.kind, href: item.href
-  })));
-  return discovered;
-}
-
-function buildDiscoveredSearchRequests(siteMap, title) {
+function buildSearchUrls(domain, title, homepageHtml) {
   const requests = [];
-  const encoded = encodeURIComponent(title);
-  const add = request => {
-    const key = request.method + ":" + request.url + ":" + (request.body || "");
-    if (!requests.some(item => item.key === key)) requests.push({ ...request, key });
-  };
+  const seen = new Set();
+  const source = String(homepageHtml || "");
 
-  for (const form of siteMap.searchForms || []) {
-    const values = new URLSearchParams();
-    for (const field of form.fields || []) values.set(field.name, field.value || "");
-    values.set(form.field || "s", title);
-    if (form.method === "post") {
-      add({ method: "POST", url: form.action, body: values.toString() });
-    } else {
-      const url = new URL(form.action);
-      for (const [name, value] of values.entries()) url.searchParams.set(name, value);
-      add({ method: "GET", url: url.href });
+  const formRegex =
+    /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+
+  let formMatch;
+
+  while ((formMatch = formRegex.exec(source)) !== null) {
+    const attrs = formMatch[1];
+    const body = formMatch[2];
+
+    const method = (
+      getAttribute(attrs, "method") || "get"
+    ).toLowerCase();
+
+    if (method !== "get") continue;
+
+    const action = absoluteUrl(
+      getAttribute(attrs, "action") || "/",
+      domain + "/"
+    );
+
+    if (!action) continue;
+
+    if (
+      getOrigin(action, domain) !==
+      getOrigin(domain, domain)
+    ) {
+      continue;
+    }
+
+    const inputRegex =
+      /<(?:input|button)\b([^>]*)>/gi;
+
+    let inputMatch;
+    const names = [];
+
+    while ((inputMatch = inputRegex.exec(body)) !== null) {
+      const inputAttrs = inputMatch[1];
+
+      const name = getAttribute(inputAttrs, "name");
+
+      const type = (
+        getAttribute(inputAttrs, "type") || ""
+      ).toLowerCase();
+
+      const placeholder = getAttribute(
+        inputAttrs,
+        "placeholder"
+      );
+
+      const aria = getAttribute(
+        inputAttrs,
+        "aria-label"
+      );
+
+      if (!name) continue;
+
+      if (
+        type === "hidden" ||
+        type === "submit" ||
+        type === "button"
+      ) {
+        continue;
+      }
+
+      if (
+        type === "search" ||
+        /search|بحث|كلمة|عنوان|query|keyword/i.test(
+          name + " " + placeholder + " " + aria
+        )
+      ) {
+        names.push(name);
+      }
+    }
+
+    const uniqueNames = Array.from(new Set(names));
+
+    for (const name of uniqueNames) {
+      try {
+        const url = new URL(action);
+
+        url.searchParams.set(name, title);
+
+        const value = url.href;
+
+        if (!seen.has(value)) {
+          seen.add(value);
+          requests.push(value);
+        }
+
+      } catch (_) {}
     }
   }
 
-  for (const link of siteMap.searchLinks || []) {
+  // Search links may reveal the route when the form is scripted.
+  const anchorRegex =
+    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+
+  while ((formMatch = anchorRegex.exec(source)) !== null) {
+    const label = stripTags(formMatch[2]);
+
+    const href = absoluteUrl(
+      getAttribute(formMatch[1], "href"),
+      domain + "/"
+    );
+
+    if (!href) continue;
+
+    if (
+      getOrigin(href, domain) !==
+      getOrigin(domain, domain)
+    ) {
+      continue;
+    }
+
+    if (!/(بحث|search)/i.test(label + " " + href)) {
+      continue;
+    }
+
     try {
-      const url = new URL(link);
-      const params = [...url.searchParams.keys()];
-      const field = params.find(name => /(s|q|query|search|keyword)/i.test(name)) || "s";
-      url.searchParams.set(field, title);
-      add({ method: "GET", url: url.href });
+      const url = new URL(href);
+
+      const params = Array.from(
+        url.searchParams.keys()
+      );
+
+      const key = params.find(item =>
+        /^(q|s|query|search|keyword|term)$/i.test(item)
+      ) || "q";
+
+      url.searchParams.set(key, title);
+
+      if (!seen.has(url.href)) {
+        seen.add(url.href);
+        requests.push(url.href);
+      }
+
     } catch (_) {}
   }
 
-  // Generic patterns are fallback-only, after the homepage has been inspected.
-  const domain = siteMap.domain;
-  add({ method: "GET", url: domain + "/?s=" + encoded });
-  add({ method: "GET", url: domain + "/search?q=" + encoded });
-  add({ method: "GET", url: domain + "/search?query=" + encoded });
-  add({ method: "GET", url: domain + "/search?keyword=" + encoded });
-  add({ method: "GET", url: domain + "/search/" + encodeURIComponent(normalizeTitle(title).replace(/\s+/g, "-")) });
+  // Compatibility fallbacks only if the real form was not found.
+  if (!requests.length) {
+    const encoded = encodeURIComponent(title);
+
+    for (const value of [
+      domain + "/search?q=" + encoded,
+      domain + "/?s=" + encoded,
+      domain + "/search?query=" + encoded
+    ]) {
+      if (!seen.has(value)) {
+        seen.add(value);
+        requests.push(value);
+      }
+    }
+  }
+
   return requests;
 }
 
+async function getAlooySearchUrls(domain, title) {
+  let homepageHtml = "";
+
+  try {
+    const home = await withCache(
+      "alooy-home:" + domain,
+      5 * 60 * 1000,
+      () => fetchText(domain + "/")
+    );
+
+    homepageHtml = home.text || "";
+
+  } catch (error) {
+    console.log(
+      "[Z3ter] Could not inspect search form:",
+      error.message || String(error)
+    );
+  }
+
+  return buildSearchUrls(
+    domain,
+    title,
+    homepageHtml
+  );
+}
+
 async function searchAlooy(title, domain) {
-  const key = "alooy-search:" + domain + ":" + normalizeTitle(title);
+  const cacheKey =
+    "alooy-search:" +
+    domain +
+    ":" +
+    normalizeTitle(title);
 
-  return withCache(key, 3 * 60 * 1000, async () => {
-    let lastError = null;
-    let siteMap;
-    try {
-      siteMap = await discoverAlooySite(domain, false);
-    } catch (error) {
-      lastError = error;
-      console.log("[Z3ter] Homepage discovery failed:", error.message || String(error));
-      siteMap = { domain, homepage: domain + "/", searchForms: [], searchLinks: [] };
-    }
+  return withCache(
+    cacheKey,
+    3 * 60 * 1000,
+    async () => {
+      const searchUrls = await getAlooySearchUrls(
+        domain,
+        title
+      );
 
-    const requests = buildDiscoveredSearchRequests(siteMap, title);
-    const allResults = [];
-    const seen = new Set();
+      for (const url of searchUrls) {
+        try {
+          const page = await fetchText(url, {
+            Referer: domain + "/"
+          });
 
-    for (const request of requests) {
-      try {
-        const options = request.method === "POST" ? {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: request.body
-        } : undefined;
-        const page = await fetchText(request.url, options);
-        const results = parseAlooyResults(page.text, page.url || domain);
-        console.log("[Z3ter] Alooy discovered search", request.method, request.url, "=>", results.length, "results");
-        for (const result of results) {
-          if (!seen.has(result.url)) {
-            seen.add(result.url);
-            allResults.push(result);
-          }
+          const results = parseAlooyResults(
+            page.text,
+            page.url || domain
+          );
+
+          console.log(
+            "[Z3ter] Alooy search:",
+            title,
+            "=>",
+            results.length
+          );
+
+          if (results.length) return results;
+
+        } catch (error) {
+          console.log(
+            "[Z3ter] Search endpoint failed:",
+            url,
+            error.message || String(error)
+          );
         }
-      } catch (error) {
-        lastError = error;
-        console.log("[Z3ter] Discovered search request failed:", request.url, error.message || String(error));
       }
-    }
 
-    if (!allResults.length && lastError) {
-      console.log("[Z3ter] No usable search response for", title, "| last error:", lastError.message || String(lastError));
+      return [];
     }
-    return allResults;
-  });
+  );
 }
 
 async function searchAlooyTitles(titles, domain) {
-  const groups = await mapLimit(titles, 3, async title => {
-    try {
-      return await searchAlooy(title, domain);
-    } catch (error) {
-      console.log("[Z3ter] Search failed for", title + ":", error.message || String(error));
-      return [];
+  const groups = await mapLimit(
+    titles,
+    3,
+    async title => {
+      try {
+        return await searchAlooy(title, domain);
+      } catch (error) {
+        console.log(
+          "[Z3ter] Search failed:",
+          title,
+          error.message || String(error)
+        );
+
+        return [];
+      }
     }
-  });
+  );
 
   const results = [];
   const seen = new Set();
@@ -851,414 +1298,943 @@ async function searchAlooyTitles(titles, domain) {
   return results;
 }
 
-/* -------------------- elCinema optional aliases -------------------- */
-
-async function fetchElcinemaAliases(query) {
-  try {
-    const page = await fetchText(
-      ELCINEMA_SEARCH + "?q=" + encodeURIComponent(query)
-    );
-
-    const nodes = parseHtml(page.text);
-    const aliases = [];
-    const seen = new Set();
-
-    for (const anchor of nodes.filter(node => node.tag === "a")) {
-      const url = getNodeUrl(anchor, "href", page.url || ELCINEMA_SEARCH);
-      const title = nodeText(anchor) || getAttribute(anchor.attrs, "title");
-      if (!url || !title) continue;
-
-      let parsed;
-      try { parsed = new URL(url); } catch (_) { continue; }
-
-      if (
-        !/(^|\.)elcinema\.com$/i.test(parsed.hostname) ||
-        !/\/work\/\d+\/?/i.test(parsed.pathname)
-      ) continue;
-
-      const normalized = normalizeTitle(title);
-      if (!normalized || seen.has(normalized)) continue;
-
-      seen.add(normalized);
-      aliases.push(title);
-      if (aliases.length >= 8) break;
-    }
-
-    console.log("[Z3ter] elCinema aliases for", query + ":", aliases.length);
-    return aliases;
-  } catch (error) {
-    console.log("[Z3ter] elCinema unavailable:", error.message || String(error));
-    return [];
-  }
-}
+/* =========================================================
+   ELCINEMA ALIASES
+========================================================= */
 
 async function getElcinemaAliases(query) {
+  const key = "elcinema:" + normalizeTitle(query);
+
   return withCache(
-    "elcinema:" + normalizeTitle(query),
+    key,
     30 * 60 * 1000,
-    () => fetchElcinemaAliases(query)
+    async () => {
+      try {
+        const page = await fetchText(
+          ELCINEMA_SEARCH + "?q=" + encodeURIComponent(query)
+        );
+
+        const aliases = [];
+        const seen = new Set();
+
+        const anchorRegex =
+          /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+
+        let match;
+
+        while ((match = anchorRegex.exec(page.text)) !== null) {
+          const url = absoluteUrl(
+            getAttribute(match[1], "href"),
+            page.url || ELCINEMA_SEARCH
+          );
+
+          const title =
+            stripTags(match[2]) ||
+            getAttribute(match[1], "title");
+
+          if (!url || !title) continue;
+
+          let parsed;
+
+          try {
+            parsed = new URL(url);
+          } catch (_) {
+            continue;
+          }
+
+          if (
+            !/(^|\.)elcinema\.com$/i.test(parsed.hostname) ||
+            !/\/work\/\d+\/?/i.test(parsed.pathname)
+          ) {
+            continue;
+          }
+
+          const normalized = normalizeTitle(title);
+
+          if (
+            normalized &&
+            !seen.has(normalized)
+          ) {
+            seen.add(normalized);
+            aliases.push(title);
+
+            if (aliases.length >= 8) break;
+          }
+        }
+
+        return aliases;
+
+      } catch (error) {
+        console.log(
+          "[Z3ter] elCinema alias lookup failed:",
+          error.message || String(error)
+        );
+
+        return [];
+      }
+    }
   );
 }
 
-/* -------------------- Episode selection -------------------- */
+/* =========================================================
+   REQUEST ID NORMALIZATION
+========================================================= */
+
+function normalizeRequestId(rawId, mediaType, season, episode) {
+  const parts = String(
+    rawId == null ? "" : rawId
+  ).trim().split(":").filter(Boolean);
+
+  if (!parts.length) {
+    throw new Error("Empty TMDB ID");
+  }
+
+  let id = parts[0];
+  let extra = parts.slice(1);
+
+  const prefix = parts[0].toLowerCase();
+
+  let normalizedType = String(
+    mediaType || ""
+  ).toLowerCase();
+
+  if (
+    ["tmdb", "tv", "series", "movie"].includes(prefix) &&
+    parts.length > 1
+  ) {
+    if (prefix === "movie") normalizedType = "movie";
+
+    if (
+      prefix === "tv" ||
+      prefix === "series"
+    ) {
+      normalizedType = "tv";
+    }
+
+    id = parts[1];
+    extra = parts.slice(2);
+  }
+
+  if (
+    season == null &&
+    extra.length >= 1 &&
+    /^\d+$/.test(extra[0])
+  ) {
+    season = Number(extra[0]);
+  }
+
+  if (
+    episode == null &&
+    extra.length >= 2 &&
+    /^\d+$/.test(extra[1])
+  ) {
+    episode = Number(extra[1]);
+  }
+
+  if (
+    normalizedType === "series" ||
+    normalizedType === "show"
+  ) {
+    normalizedType = "tv";
+  }
+
+  if (
+    normalizedType !== "movie" &&
+    normalizedType !== "tv"
+  ) {
+    throw new Error(
+      "Unsupported media type: " + mediaType
+    );
+  }
+
+  id = String(id || "").trim();
+
+  if (!id) {
+    throw new Error(
+      "Missing TMDB ID after normalization"
+    );
+  }
+
+  if (normalizedType === "tv" && episode != null) {
+    episode = Number(episode);
+  }
+
+  if (normalizedType === "tv" && season != null) {
+    season = Number(season);
+  }
+
+  return {
+    id,
+    mediaType: normalizedType,
+    season,
+    episode
+  };
+}
+
+/* =========================================================
+   SEASON AND EPISODE SELECTION
+========================================================= */
+
+function detectSeasonFromBlock(blockHtml, fallbackSeason) {
+  const heading = String(blockHtml || "").match(
+    /<[^>]*class\s*=\s*["'][^"']*\bmovie-heading\b[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i
+  );
+
+  if (heading) {
+    const detected = getSeasonNumber(
+      stripTags(heading[1])
+    );
+
+    if (detected != null) return detected;
+  }
+
+  return fallbackSeason == null
+    ? null
+    : Number(fallbackSeason);
+}
 
 function getEpisodeNumber(label) {
   const text = stripTags(label);
+
   const patterns = [
-    /(?:episode|ep|الحلقة|حلقة|الحلقه)\s*[-:#]?\s*(\d+)/i,
-    /^\s*(\d+)\s*$/
+    /(?:episode|ep)\s*[-:#]?\s*0*(\d+)/i,
+    /(?:الحلقة|الحلقه|حلقة)\s*[-:#]?\s*0*(\d+)/i,
+    /^\s*0*(\d+)\s*$/
   ];
 
   for (const pattern of patterns) {
     const match = text.match(pattern);
+
     if (match) return Number(match[1]);
   }
 
   return null;
 }
 
-async function getEpisodeUrl(seriesUrl, season, episode) {
-  const page = await withCache(
-    "episode-page:" + seriesUrl,
-    CACHE_TTL_MS,
-    () => fetchText(seriesUrl)
-  );
+function parseSeasonBlocks(html, requestedSeason) {
+  const source = String(html || "");
 
-  const html = String(page.text || "");
-  const wantedEpisode = Number(episode);
-  const wantedSeason = season == null ? null : Number(season);
-  const candidates = [];
-  const seen = new Set();
+  const startRegex =
+    /<div\b(?=[^>]*\bclass\s*=\s*["'][^"']*\bseason\b[^"']*["'])[^>]*>/gi;
 
-  function detectBlockSeason(blockHtml) {
-    const heading = blockHtml.match(/<div[^>]*class=["'][^"']*movie-heading[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
-    if (!heading) return 1;
-    const label = stripTags(heading[1]);
-    const numeric = label.match(/(\d+)/);
-    if (numeric) return Number(numeric[1]);
-    const words = [
-      [/الأول|الاول/, 1], [/الثاني|الثانى/, 2], [/الثالث/, 3],
-      [/الرابع/, 4], [/الخامس/, 5], [/السادس/, 6],
-      [/السابع/, 7], [/الثامن/, 8], [/التاسع/, 9], [/العاشر/, 10]
-    ];
-    for (const pair of words) if (pair[0].test(label)) return pair[1];
-    return 1;
+  const starts = [];
+
+  let match;
+
+  while ((match = startRegex.exec(source)) !== null) {
+    starts.push(match.index);
   }
 
-  function addEpisode(rawUrl, label, blockSeason) {
-    const url = absoluteUrl(rawUrl, page.url || seriesUrl);
-    if (!url || seen.has(url)) return;
-    const number = getEpisodeNumber(label);
-    if (number == null) return;
-    seen.add(url);
-    candidates.push({ url, episode: number, season: blockSeason, label });
+  if (!starts.length) {
+    return [{
+      html: source,
+      season: requestedSeason == null
+        ? 1
+        : Number(requestedSeason)
+    }];
   }
 
-  // Alooy episode buttons usually have class="btn-ep" and a ?key=... URL.
-  const seasonParts = html.split(/(?=<div\s+class=["'][^"']*season[^"']*["'])/i);
-  const blocks = seasonParts.length > 1 ? seasonParts : [html];
+  const blocks = [];
 
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i];
-    const blockSeason = blocks.length > 1 ? detectBlockSeason(block) : 1;
-    const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-    let match;
-    while ((match = anchorPattern.exec(block)) !== null) {
-      const tag = "<a " + match[1] + ">";
-      const href = getAttribute(tag, "href") ||
-        getAttribute(tag, "data-href") || getAttribute(tag, "data-url");
-      const classes = getAttribute(tag, "class");
-      const label = stripTags(match[2]);
-      if (href && (/btn-ep/i.test(classes) ||
-          /(?:episode|ep|الحلقة|الحلقه|حلقة)\s*[-:#]?\s*\d+|\b\d+\b/i.test(label))) {
-        addEpisode(href, label, blockSeason);
-      }
+  if (starts[0] > 0) {
+    const before = source.slice(0, starts[0]);
+
+    if (/<a\b[^>]*\bkey=/i.test(before)) {
+      blocks.push({
+        html: before,
+        season: requestedSeason == null
+          ? 1
+          : Number(requestedSeason)
+      });
     }
   }
 
-  // Fallback to parsed anchors for a different Alooy theme structure.
-  if (!candidates.length) {
-    const nodes = parseHtml(html);
-    for (const node of nodes) {
-      if (node.tag !== "a") continue;
-      const label = nodeText(node);
-      const href = getAttribute(node.attrs, "href") ||
-        getAttribute(node.attrs, "data-href") || getAttribute(node.attrs, "data-url");
-      if (href && (hasClass(node, "btn-ep") ||
-          /(?:episode|ep|الحلقة|الحلقه|حلقة)\s*\d+/i.test(label))) {
-        addEpisode(href, label, 1);
-      }
-    }
+  for (let i = 0; i < starts.length; i++) {
+    const end =
+      i + 1 < starts.length
+        ? starts[i + 1]
+        : source.length;
+
+    const blockHtml = source.slice(
+      starts[i],
+      end
+    );
+
+    blocks.push({
+      html: blockHtml,
+      season: detectSeasonFromBlock(
+        blockHtml,
+        i + 1
+      )
+    });
   }
 
-  console.log("[Z3ter] Episode links found:", candidates.length,
-    "| requested season:", wantedSeason, "| episode:", wantedEpisode);
-
-  let matches = candidates.filter(item => item.episode === wantedEpisode);
-  if (wantedSeason != null) {
-    const seasonMatches = matches.filter(item => item.season === wantedSeason);
-    if (seasonMatches.length) matches = seasonMatches;
-  }
-
-  if (matches.length === 1) return matches[0].url;
-  if (matches.length > 1) {
-    throw new Error("Ambiguous episode selection for season " +
-      wantedSeason + ", episode " + wantedEpisode);
-  }
-  throw new Error("Episode " + wantedEpisode +
-    (wantedSeason == null ? "" : " of season " + wantedSeason) +
-    " was not found on the AlooyTV series page");
+  return blocks;
 }
 
-/* -------------------- Stream extraction -------------------- */
+async function getEpisodeUrl(seriesUrl, season, episode, domain) {
+  if (
+    episode == null ||
+    !Number.isFinite(Number(episode))
+  ) {
+    throw new Error(
+      "TV request is missing a valid episode number"
+    );
+  }
+
+  const page = await withCache(
+    "series-page:" + seriesUrl,
+    CACHE_TTL_MS,
+    () => fetchText(seriesUrl, {
+      Referer: domain + "/"
+    })
+  );
+
+  const blocks = parseSeasonBlocks(
+    page.text,
+    season
+  );
+
+  const candidates = [];
+  const seenUrls = new Set();
+
+  const anchorRegex =
+    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+
+  for (const block of blocks) {
+    anchorRegex.lastIndex = 0;
+
+    let match;
+
+    while (
+      (match = anchorRegex.exec(block.html)) !== null
+    ) {
+      const attrs = match[1];
+
+      const label =
+        stripTags(match[2]) ||
+        getAttribute(attrs, "title") ||
+        getAttribute(attrs, "aria-label");
+
+      const rawUrl =
+        getAttribute(attrs, "href") ||
+        getAttribute(attrs, "data-href");
+
+      const url = absoluteUrl(
+        rawUrl,
+        page.url || seriesUrl
+      );
+
+      const classes = getAttribute(
+        attrs,
+        "class"
+      );
+
+      const episodeNumber = getEpisodeNumber(label);
+
+      // Episode buttons must have their own key.
+      // Never substitute the series URL or episode one.
+      if (
+        !url ||
+        !/[?&]key=[^&#]+/i.test(url)
+      ) {
+        continue;
+      }
+
+      if (
+        !/(?:^|\s)btn-ep(?:\s|$)/i.test(classes) &&
+        episodeNumber == null
+      ) {
+        continue;
+      }
+
+      if (episodeNumber == null) continue;
+
+      if (seenUrls.has(url)) continue;
+
+      seenUrls.add(url);
+
+      candidates.push({
+        url,
+        label,
+        season: block.season,
+        episode: episodeNumber
+      });
+    }
+  }
+
+  const wantedEpisode = Number(episode);
+
+  const wantedSeason =
+    season == null
+      ? null
+      : Number(season);
+
+  const episodeMatches = candidates.filter(
+    item => item.episode === wantedEpisode
+  );
+
+  let selected = null;
+
+  if (wantedSeason != null) {
+    const exactSeason = episodeMatches.filter(
+      item => item.season === wantedSeason
+    );
+
+    if (exactSeason.length === 1) {
+      selected = exactSeason[0];
+
+    } else if (exactSeason.length > 1) {
+      throw new Error(
+        "More than one AlooyTV link matched S" +
+        wantedSeason +
+        "E" +
+        wantedEpisode
+      );
+    }
+  }
+
+  if (
+    !selected &&
+    episodeMatches.length === 1
+  ) {
+    if (
+      blocks.length === 1 ||
+      wantedSeason == null
+    ) {
+      selected = episodeMatches[0];
+    }
+  }
+
+  if (!selected) {
+    const available = candidates
+      .map(item =>
+        "S" + item.season + "E" + item.episode
+      )
+      .slice(0, 20)
+      .join(", ");
+
+    throw new Error(
+      "AlooyTV episode not found: S" +
+      (wantedSeason == null ? "?" : wantedSeason) +
+      "E" +
+      wantedEpisode +
+      ". Found: " +
+      (available || "no keyed episode links")
+    );
+  }
+
+  const sibling = candidates.find(
+    item => item.url !== selected.url
+  );
+
+  const episodeData = {
+    url: selected.url,
+
+    referer: sibling
+      ? sibling.url
+      : seriesUrl,
+
+    season: selected.season,
+    episode: selected.episode
+  };
+
+  console.log(
+    "[Z3ter] Selected AlooyTV episode:",
+    "S" + selected.season + "E" + selected.episode,
+    selected.label,
+    selected.url,
+    "| referer:",
+    episodeData.referer
+  );
+
+  return episodeData;
+}
+
+/* =========================================================
+   DIRECT STREAM EXTRACTION
+========================================================= */
+
+function isMediaExtension(url) {
+  return /\.(?:m3u8|mpd|mp4|mkv|mov|webm)(?:$|[?#])/i.test(
+    String(url || "")
+  );
+}
+
+function isMediaMime(type) {
+  return /^(?:video\/|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|dash\+xml))/i.test(
+    String(type || "").trim()
+  );
+}
+
+function isBlockedHost(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+
+    return /doubleclick|googlesyndication|googleadservices|facebook|twitter|tiktok|adsystem|popads|adsterra|push-house|onclick|trafficjunky/i.test(
+      host
+    );
+
+  } catch (_) {
+    return true;
+  }
+}
 
 function collectMediaUrls(html, baseUrl) {
   const source = String(html || "");
-  const nodes = parseHtml(source);
+
   const found = [];
+  const seen = new Set();
 
-  function add(rawUrl, typeHint, titleHint) {
+  function add(rawUrl, mimeType, fromMediaElement) {
     const url = absoluteUrl(rawUrl, baseUrl);
-    if (!url || !/^https?:\/\//i.test(url)) return;
 
-    const lower = url.toLowerCase();
-    const type = String(typeHint || "").toLowerCase();
+    if (!url || isBlockedHost(url)) return;
 
     if (
-      !/\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|\.mp4(?:$|[?#])/i.test(lower) &&
-      !/mpegurl|dash|video\/mp4/.test(type)
-    ) return;
+      !isMediaExtension(url) &&
+      !fromMediaElement
+    ) {
+      return;
+    }
 
-    found.push({ url, type, title: titleHint || "" });
+    if (!seen.has(url)) {
+      seen.add(url);
+
+      found.push({
+        url,
+        mimeType: String(mimeType || "")
+      });
+    }
   }
 
-  for (const node of nodes) {
-    if (node.tag === "source") {
-      add(
-        getAttribute(node.attrs, "src") || getAttribute(node.attrs, "data-src"),
-        getAttribute(node.attrs, "type"),
-        getAttribute(node.attrs, "title")
-      );
-    } else if (node.tag === "video") {
-      add(
-        getAttribute(node.attrs, "src") || getAttribute(node.attrs, "data-src"),
-        "video/mp4",
-        ""
-      );
-    }
+  const mediaTagRegex =
+    /<(source|video)\b([^>]*)>/gi;
+
+  let match;
+
+  while (
+    (match = mediaTagRegex.exec(source)) !== null
+  ) {
+    const tag = match[1].toLowerCase();
+    const attrs = match[2];
+
+    const rawUrl =
+      getAttribute(attrs, "src") ||
+      getAttribute(attrs, "data-src") ||
+      getAttribute(attrs, "data-url") ||
+      getAttribute(attrs, "data-file");
+
+    const type = getAttribute(attrs, "type");
+
+    add(
+      rawUrl,
+      type,
+      tag === "video" || isMediaMime(type)
+    );
   }
 
   const normalized = source
     .replace(/\\\//g, "/")
     .replace(/&amp;/gi, "&")
-    .replace(/\\u0026/gi, "&");
+    .replace(/\\u0026/gi, "&")
+    .replace(/\\x26/gi, "&");
 
   const directPattern =
-    /https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4)(?:\?[^"'\\\s<>]*)?/gi;
+    /https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4|mkv|mov|webm)(?:\?[^"'\\\s<>]*)?/gi;
 
-  let match;
-  while ((match = directPattern.exec(normalized)) !== null) add(match[0], "", "");
+  while (
+    (match = directPattern.exec(normalized)) !== null
+  ) {
+    add(match[0], "", false);
+  }
 
   const configPattern =
-    /["'](?:file|src|url|source|hls|dash)["']\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4)(?:\?[^"']*)?)["']/gi;
+    /["'](?:file|src|url|source|hls|dash)["']\s*:\s*["']([^"']+\.(?:m3u8|mpd|mp4|mkv|mov|webm)(?:\?[^"']*)?)["']/gi;
 
-  while ((match = configPattern.exec(normalized)) !== null) add(match[1], "", "");
+  while (
+    (match = configPattern.exec(normalized)) !== null
+  ) {
+    add(match[1], "", false);
+  }
 
   return found;
 }
 
-async function extractStreams(pageUrl, domain) {
+async function extractStreams(pageUrl, domain, pageReferer) {
   const visited = new Set();
   const gathered = [];
 
   async function inspect(url, depth, referer) {
-    if (!url || visited.has(url) || depth > 2) return;
+    if (
+      !url ||
+      visited.has(url) ||
+      depth > 2
+    ) {
+      return;
+    }
+
     visited.add(url);
 
     let page;
+
     try {
-      page = await fetchText(url);
+      page = await fetchText(url, {
+        Referer:
+          referer ||
+          pageReferer ||
+          domain + "/",
+
+        "User-Agent": USER_AGENT,
+
+        "Accept-Language":
+          "ar-IQ,ar;q=0.9,en-US;q=0.8,en;q=0.7"
+      });
+
     } catch (error) {
-      console.log("[Z3ter] Player page fetch failed:", url, error.message || String(error));
+      console.log(
+        "[Z3ter] Playback page failed:",
+        url,
+        error.message || String(error)
+      );
+
       return;
     }
 
     const finalUrl = page.url || url;
-    const media = collectMediaUrls(page.text, finalUrl);
+
+    const media = collectMediaUrls(
+      page.text,
+      finalUrl
+    );
+
+    const videoReferer =
+      getOrigin(finalUrl, domain) + "/";
 
     for (const item of media) {
-      gathered.push({ url: item.url, referer: referer || finalUrl });
+      gathered.push({
+        url: item.url,
+        referer: videoReferer || finalUrl
+      });
     }
 
     if (depth >= 2) return;
 
-    const nodes = parseHtml(page.text);
-    const frames = nodes.filter(node => node.tag === "iframe");
-    const frameUrls = [];
+    const frameRegex =
+      /<(?:iframe|embed)\b([^>]*)>/gi;
 
-    for (const frame of frames) {
+    const frames = [];
+
+    let match;
+
+    while (
+      (match = frameRegex.exec(page.text)) !== null
+    ) {
+      const raw =
+        getAttribute(match[1], "src") ||
+        getAttribute(match[1], "data-src");
+
       const frameUrl = absoluteUrl(
-        getAttribute(frame.attrs, "src") || getAttribute(frame.attrs, "data-src"),
+        raw,
         finalUrl
       );
 
-      if (!frameUrl) continue;
-
-      let host = "";
-      try { host = new URL(frameUrl).hostname.toLowerCase(); } catch (_) { continue; }
-
-      if (/doubleclick|googlesyndication|googleadservices|facebook|twitter|tiktok|adsystem/i.test(host)) {
+      if (
+        !frameUrl ||
+        isBlockedHost(frameUrl)
+      ) {
         continue;
       }
 
-      frameUrls.push(frameUrl);
+      if (!frames.includes(frameUrl)) {
+        frames.push(frameUrl);
+      }
     }
 
     await mapLimit(
-      [...new Set(frameUrls)].slice(0, 3),
+      frames.slice(0, 4),
       2,
-      frameUrl => inspect(frameUrl, depth + 1, finalUrl)
+      frameUrl =>
+        inspect(frameUrl, depth + 1, finalUrl)
     );
   }
 
-  await inspect(pageUrl, 0, pageUrl);
-
-  const unique = gathered.filter(
-    (item, index, all) => all.findIndex(other => other.url === item.url) === index
+  await inspect(
+    pageUrl,
+    0,
+    domain + "/"
   );
+
+  const unique = [];
+  const seen = new Set();
+
+  for (const item of gathered) {
+    if (!seen.has(item.url)) {
+      seen.add(item.url);
+      unique.push(item);
+    }
+  }
 
   const streams = unique.map(item => {
     const lower = item.url.toLowerCase();
 
-    const format = /\.m3u8(?:$|[?#])/.test(lower)
-      ? "HLS"
-      : /\.mpd(?:$|[?#])/.test(lower)
-        ? "DASH"
-        : /\.mp4(?:$|[?#])/.test(lower)
-          ? "MP4"
-          : "";
+    const quality =
+      /2160|4k/.test(lower)
+        ? "2160p"
+        : /1440/.test(lower)
+          ? "1440p"
+          : /1080/.test(lower)
+            ? "1080p"
+            : /720/.test(lower)
+              ? "720p"
+              : /480/.test(lower)
+                ? "480p"
+                : "auto";
 
-    const quality = /1080/.test(lower)
-      ? "1080p"
-      : /720/.test(lower)
-        ? "720p"
-        : /480/.test(lower)
-          ? "480p"
-          : "auto";
+    const format =
+      /\.m3u8(?:$|[?#])/.test(lower)
+        ? "HLS"
+        : /\.mpd(?:$|[?#])/.test(lower)
+          ? "DASH"
+          : /\.mp4(?:$|[?#])/.test(lower)
+            ? "MP4"
+            : /\.mkv(?:$|[?#])/.test(lower)
+              ? "MKV"
+              : "Direct";
 
     return {
       name: PROVIDER_NAME + " - AlooyTV",
-      title: "AlooyTV | " + quality + (format ? " | " + format : ""),
+
+      title:
+        "AlooyTV | " +
+        quality +
+        " | " +
+        format,
+
       url: item.url,
+
       quality,
+
       headers: {
-        Referer: item.referer || domain + "/",
+        Referer:
+          item.referer ||
+          domain + "/",
+
         "User-Agent": USER_AGENT
       }
     };
   });
 
-  console.log("[Z3ter] Player pages inspected:", visited.size, "| media URLs:", unique.length);
+  console.log(
+    "[Z3ter] Playback pages inspected:",
+    visited.size,
+    "| unique media URLs:",
+    streams.length
+  );
+
   return streams;
 }
 
-/* -------------------- Nuvio entry point -------------------- */
+/* =========================================================
+   NUVIO ENTRY POINT
+========================================================= */
 
-async function getStreams(tmdbId, mediaType, season, episode) {
-  let stage = "validation";
+async function getStreams(
+  tmdbId,
+  mediaType,
+  season,
+  episode
+) {
+  let stage = "request normalization";
 
   try {
-    if (!tmdbId || !["movie", "tv"].includes(mediaType)) {
-      console.log("[Z3ter] Invalid input:", { tmdbId, mediaType, season, episode });
-      return [];
+    const request = normalizeRequestId(
+      tmdbId,
+      mediaType,
+      season,
+      episode
+    );
+
+    tmdbId = request.id;
+    mediaType = request.mediaType;
+    season = request.season;
+    episode = request.episode;
+
+    console.log("[Z3ter] Request:", {
+      id: tmdbId,
+      mediaType,
+
+      season:
+        season == null
+          ? null
+          : Number(season),
+
+      episode:
+        episode == null
+          ? null
+          : Number(episode)
+    });
+
+    if (
+      mediaType === "tv" &&
+      episode == null
+    ) {
+      throw new Error(
+        "Nuvio did not provide an episode number"
+      );
     }
 
-    stage = "domain discovery";
-    let domain = await getAlooyDomain(mediaType, false);
-    console.log("[Z3ter] Active domain:", domain);
+    stage = "AlooyTV domain discovery";
 
-    stage = "TMDB API title lookup";
-    const tmdbTitles = await getTmdbTitles(tmdbId, mediaType);
-    const searchTitles = [...tmdbTitles];
+    let domain = await getAlooyDomain(false);
+
+    stage = "TMDB title lookup";
+
+    const tmdbTitles = await getTmdbTitles(
+      tmdbId,
+      mediaType
+    );
+
+    const searchTitles = tmdbTitles.slice();
 
     const aliasGroups = await mapLimit(
-      tmdbTitles,
+      tmdbTitles.slice(0, 5),
       3,
       title => getElcinemaAliases(title)
     );
 
     for (const aliases of aliasGroups) {
-      for (const alias of aliases) {
-        if (!searchTitles.some(existing => normalizeTitle(existing) === normalizeTitle(alias))) {
+      for (const alias of aliases || []) {
+        if (searchTitles.length >= 12) break;
+
+        if (
+          !searchTitles.some(
+            item =>
+              normalizeTitle(item) ===
+              normalizeTitle(alias)
+          )
+        ) {
           searchTitles.push(alias);
         }
       }
+
+      if (searchTitles.length >= 12) break;
     }
 
-    console.log("[Z3ter] Titles to search:", searchTitles);
+    stage = "AlooyTV title search";
 
-    stage = "AlooyTV search";
-    let allResults = await searchAlooyTitles(searchTitles, domain);
+    const searchQueries = buildSearchQueries(
+      searchTitles,
+      mediaType,
+      season
+    );
 
-    if (!allResults.length) {
+    let results = await searchAlooyTitles(
+      searchQueries,
+      domain
+    );
+
+    let selected = chooseBestResult(
+      results,
+      searchTitles,
+      mediaType,
+      season
+    );
+
+    // Refresh the official landing page if no result was found.
+    if (!selected) {
       try {
-        const refreshedDomain = await getAlooyDomain(mediaType, true);
+        const refreshed = await getAlooyDomain(true);
 
-        if (refreshedDomain && refreshedDomain !== domain) {
-          console.log("[Z3ter] Viewing domain changed; retrying:", refreshedDomain);
-          domain = refreshedDomain;
-          allResults = await searchAlooyTitles(searchTitles, domain);
+        if (
+          refreshed &&
+          refreshed !== domain
+        ) {
+          domain = refreshed;
+
+          results = await searchAlooyTitles(
+            searchQueries,
+            domain
+          );
+
+          selected = chooseBestResult(
+            results,
+            searchTitles,
+            mediaType,
+            season
+          );
         }
+
       } catch (error) {
-        console.log("[Z3ter] Domain refresh failed:", error.message || String(error));
+        console.log(
+          "[Z3ter] Domain refresh failed:",
+          error.message || String(error)
+        );
       }
     }
 
-    const match = chooseBestResult(allResults, searchTitles);
+    if (!selected) {
+      console.log(
+        "[Z3ter] No matching title found. Results:",
+        results.length
+      );
 
-    if (!match) {
-      console.log("[Z3ter] No matching AlooyTV title. Candidates:", allResults.length);
       return [];
     }
 
     console.log(
-      "[Z3ter] Selected title:",
-      match.title,
+      "[Z3ter] Selected AlooyTV title:",
+      selected.title,
       "| score:",
-      match.score,
-      "| URL:",
-      match.url
+      selected.score,
+      "| season:",
+      getSeasonNumber(selected.title),
+      "| url:",
+      selected.url
     );
 
-    let playbackPage = match.url;
+    let playbackPage = selected.url;
+    let playbackReferer = selected.url;
 
     if (mediaType === "tv") {
-      stage = "episode selection";
+      stage = "season/episode selection";
 
-      if (episode == null) {
-        console.log("[Z3ter] TV request has no episode number.");
-        return [];
-      }
+      const episodeData = await getEpisodeUrl(
+        selected.url,
+        season,
+        episode,
+        domain
+      );
 
-      playbackPage = await getEpisodeUrl(match.url, season, episode);
-      console.log("[Z3ter] Selected episode page:", playbackPage);
-    } else if (mediaType === "movie") {
-      stage = "movie playback selection";
-      playbackPage = match.url;
-      console.log("[Z3ter] Selected movie page:", playbackPage);
+      playbackPage = episodeData.url;
+      playbackReferer = episodeData.referer;
     }
 
     stage = "stream extraction";
-    const streams = await extractStreams(playbackPage, domain);
 
-    console.log("[Z3ter] Finished. Stream count:", streams.length);
+    const streams = await extractStreams(
+      playbackPage,
+      domain,
+      playbackReferer
+    );
+
+    console.log(
+      "[Z3ter] Completed at",
+      stage,
+      "| stream count:",
+      streams.length
+    );
+
     return streams;
+
   } catch (error) {
     console.error(
       "[Z3ter] Failed at stage:",
       stage,
       "| Error:",
-      error && error.message ? error.message : String(error)
+      error && error.message
+        ? error.message
+        : String(error)
     );
 
     return [];
